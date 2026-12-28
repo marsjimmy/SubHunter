@@ -1,5 +1,11 @@
 # 更新日志
 
+## 未发布
+
+- 适配 ARM64（aarch64）平台：`fnos/build.sh` 支持 `PLATFORM=x86|arm` 目标平台，按架构校验内置 Python 3.12 运行时与 `7zz`，在构建副本中写入对应 `platform`，产物按 `SubHunter-<版本>-fnos-<架构>.fpk` 命名。
+- `scripts/fetch-7zz.sh` 支持自动识别主机架构或 `--arch x64|arm64` 下载对应架构的 7-Zip 静态版，并校验 ELF 架构。
+- 程序运行时解包字幕只选用与当前系统架构匹配的 `7zz` / 系统解压工具，避免在 ARM 设备上误用 x86 二进制导致 `Exec format error`。
+
 ## 1.0.6
 
 - 修复手动下载覆盖同名字幕、普通重试重复下载、中断任务未恢复等问题。
