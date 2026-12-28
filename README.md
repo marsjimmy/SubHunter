@@ -2,8 +2,8 @@
 
 装在飞牛 NAS（fnOS）上的**原生字幕自动下载工具**：聚合搜索各大知名字幕库，实时监控媒体目录（支持主流视频后缀与 `.strm` 文件），自动匹配并下载简体 / 繁体 / 英文 / 双语字幕；已处理的媒体记录在本地 SQLite 数据库中，**增量扫描不会重复搜索**，只有手动「全量扫描」才会重新搜索。
 
-- 版本：1.0.5
-- 平台：飞牛 fnOS（x86，需 DSM/fnOS 1.2.0 及以上），内置 Python 3.12 运行时，**不依赖 Docker / 系统 Python**
+- 版本：1.0.6
+- 平台：飞牛 fnOS（**x86_64 / arm64 双平台原生包**，需 DSM/fnOS 1.2.0 及以上），内置对应架构的 Python 3.12 运行时与 `7zz`，**不依赖 Docker / 系统 Python**
 - 默认端口：`18768`（Web 控制台：`http://NAS_IP:18768`，桌面也有「字幕猎手」图标入口）
 - 数据目录（严格遵循飞牛 fnOS 目录规范，所有路径由系统环境变量注入，不硬编码卷路径）：
   - `${TRIM_APPDEST}`：应用安装目录（程序、静态页面、内置运行时，只读）
@@ -58,7 +58,9 @@
 
 ## 二、安装（飞牛 fnOS）
 
-1. 打开飞牛 Web 管理后台 → **应用中心** → **手动安装**（右上角/设置中「安装应用」），选择 `SubHunter.fpk` 上传安装。
+1. 打开飞牛 Web 管理后台 → **应用中心** → **手动安装**（右上角/设置中「安装应用」），按 NAS 的 CPU 架构选择对应安装包上传：
+   - x86_64 设备：`SubHunter-<版本>-fnos-x86_64.fpk`
+   - ARM64 设备（aarch64）：`SubHunter-<版本>-fnos-arm64.fpk`
 2. 本安装包为**未签名包**（无开发者签名证书），安装时如出现「未签名/未知来源」安全提示，确认继续安装即可。
 3. 安装完成后在桌面或应用列表打开 **字幕猎手**（默认端口 `18768`）。
 4. 升级：再次上传新版本 fpk 即可，升级会保留数据库与设置；卸载时向导会询问是否删除数据库/设置/日志，媒体目录中的字幕文件不受影响。
@@ -168,8 +170,8 @@ SubHunter/
 │   │   ├── providers/        # 7 个字幕库适配器
 │   │   └── tools/            # 解压工具目录（7zz 二进制不入库，运行 scripts/fetch-7zz.sh 获取）
 │   └── web/                  # 原生 HTML/CSS/JS 单页中文控制台（无 CDN）
-├── scripts/fetch-7zz.sh      # 下载官方 7-Zip Linux x64 静态版 7zz
-├── tests/test_subhunter.py   # 66 个自动化测试（模拟字幕库，不依赖外网）
+├── scripts/fetch-7zz.sh      # 下载官方 7-Zip Linux 静态版 7zz（自动/指定 x64、arm64）
+├── tests/test_subhunter.py   # 自动化测试（模拟字幕库，不依赖外网）
 ├── fnos/                     # 飞牛原生 fpk 打包目录与 build.sh（fnos/package 为打包源文件）
 ├── CHANGELOG.md              # 版本更新日志
 ├── README.md
@@ -187,14 +189,22 @@ PYTHONPATH=app python3 -m subhunter --host 127.0.0.1 --port 18768 --data-dir /tm
 # 运行自动化测试
 python3 -m unittest discover -s tests -v
 
-# 获取内置 7zz（全新克隆源码后执行一次；已存在默认跳过，加 --force 覆盖）
+# 获取内置 7zz（全新克隆源码后执行一次；自动识别当前主机 x64 / arm64，已存在默认跳过，加 --force 覆盖）
 bash scripts/fetch-7zz.sh
 
-# 构建飞牛 fpk（Linux 环境，需要 fnpack 与内置 Python 3.12 运行时）
-RUNTIME_SRC=/path/to/python3.12-runtime bash fnos/build.sh
+# 构建 x86_64 飞牛 fpk（Linux 环境，需要 fnpack 与对应架构的 Python 3.12 运行时）
+RUNTIME_SRC=/path/to/python3.12-x86_64 bash fnos/build.sh
+# 输出：dist/SubHunter-<版本>-fnos-x86_64.fpk
+
+# 构建 ARM64 飞牛 fpk（可在 x86 Linux 主机上交叉打包，无需 ARM 设备）
+bash scripts/fetch-7zz.sh --arch arm64 --output app/subhunter/tools/7zz-arm64
+PLATFORM=arm RUNTIME_SRC=/path/to/python3.12-arm64 bash fnos/build.sh
+# 输出：dist/SubHunter-<版本>-fnos-arm64.fpk
 ```
 
-> 源码仓库说明：`dist/`、`fnos/build/`（构建中间目录）、`__pycache__` 及 3.6 MB 的第三方 `7zz` 二进制均已通过 `.gitignore` 排除；`fnos/package` 下的 manifest、权限配置、生命周期脚本、图标与向导文件均已入库，可按上面命令完整重建 `.fpk`。内置 Python 运行时需自备（目录下应有 `bin/python3.12` 与 `lib/python3.12`），通过 `RUNTIME_SRC` 指定。
+> ARM 构建说明：`PLATFORM=arm` 时脚本会校验内置 Python 运行时和 `7zz` 必须为 `aarch64` ELF（避免把 x86 二进制打进 ARM 包），并只在构建副本中把 `manifest` 的 `platform` 写为 `arm`；仓库里的 `fnos/package/manifest` 仍以 `x86` 作为版本管理基线。运行时默认依次查找 `fnos/runtime-arm64`、`fnos/runtime-arm`，也可用 `RUNTIME_SRC` 指定；`7zz` 默认查找 `app/subhunter/tools/7zz-arm64`，也可用 `SEVENZIP_BIN` 指定。运行时架构不匹配时构建会直接报错并提示。
+>
+> 源码仓库说明：`dist/`、`fnos/build/`（构建中间目录）、`__pycache__` 及 3.6 MB 的第三方 `7zz` 二进制（含 `7zz-arm64`）均已通过 `.gitignore` 排除；`fnos/package` 下的 manifest、权限配置、生命周期脚本、图标与向导文件均已入库，可按上面命令完整重建双平台 `.fpk`。内置 Python 运行时需自备（目录下应有 `bin/python3.12` 与 `lib/python3.12`），通过 `RUNTIME_SRC` 指定。
 
 ---
 
