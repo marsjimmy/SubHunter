@@ -1,0 +1,24 @@
+#!/bin/bash
+### 升级前：平稳停掉旧版本进程，不触碰 ${TRIM_PKGVAR} 下的用户数据（数据库、设置、日志）
+APP_NAME="${TRIM_APPNAME:-SubHunter}"
+PID_FILE="${TRIM_PKGVAR}/${APP_NAME}.pid"
+if [ ! -f "$PID_FILE" ] && [ -f "${TRIM_PKGVAR}/app.pid" ]; then
+    PID_FILE="${TRIM_PKGVAR}/app.pid"
+fi
+if [ -f "$PID_FILE" ]; then
+    pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+        count=0
+        while kill -0 "$pid" 2>/dev/null && [ $count -lt 10 ]; do
+            sleep 1
+            count=$((count + 1))
+        done
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+fi
+if command -v pkill >/dev/null 2>&1; then
+    pkill -f "${TRIM_APPDEST}/subhunter.*-m subhunter" 2>/dev/null || true
+fi
+exit 0

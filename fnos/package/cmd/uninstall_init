@@ -1,0 +1,26 @@
+#!/bin/bash
+### 卸载前：停掉进程；若卸载向导选择删除数据，则清理 ${TRIM_PKGVAR} 下的数据库/设置/日志/临时文件
+APP_NAME="${TRIM_APPNAME:-SubHunter}"
+PID_FILE="${TRIM_PKGVAR}/${APP_NAME}.pid"
+if [ ! -f "$PID_FILE" ] && [ -f "${TRIM_PKGVAR}/app.pid" ]; then
+    PID_FILE="${TRIM_PKGVAR}/app.pid"
+fi
+if [ -f "$PID_FILE" ]; then
+    pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill -TERM "$pid" 2>/dev/null || true
+        count=0
+        while kill -0 "$pid" 2>/dev/null && [ $count -lt 6 ]; do
+            sleep 1
+            count=$((count + 1))
+        done
+        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+fi
+if [ "$wizard_delete_data" = "yes" ]; then
+    # 只删应用数据目录（数据库、设置、日志、临时文件）；媒体目录里已下载的字幕文件保持不动
+    rm -rf "${TRIM_PKGVAR}/subhunter.db" "${TRIM_PKGVAR}/subhunter.db-wal" "${TRIM_PKGVAR}/subhunter.db-shm" \
+        "${TRIM_PKGVAR}/data" "${TRIM_PKGVAR}/logs" "${TRIM_PKGVAR}/home" "${TRIM_PKGVAR}/tmp" 2>/dev/null || true
+fi
+exit 0

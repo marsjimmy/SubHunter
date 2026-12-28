@@ -1,0 +1,13 @@
+{
+  ".url": {
+    "SubHunter.Application": {
+      "title": "字幕猎手",
+      "icon": "images/icon_{0}.png",
+      "type": "url",
+      "protocol": "",
+      "port": "18768",
+      "url": "/",
+      "allUsers": false
+    }
+  }
+}

@@ -1,0 +1,22 @@
+# 构建产物与安装包
+dist/
+fnos/build/
+*.fpk
+
+# 运行期数据与本地配置
+data/
+*.log
+*.db
+*.sqlite*
+.env
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+
+# 内置第三方二进制（源码仓库不提交，运行 bash scripts/fetch-7zz.sh 获取）
+app/subhunter/tools/7zz
+app/subhunter/tools/7z
+app/subhunter/tools/unrar

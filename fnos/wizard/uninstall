@@ -1,0 +1,29 @@
+[
+    {
+        "stepTitle": "卸载 字幕猎手 SubHunter",
+        "items": [
+            {
+                "type": "radio",
+                "field": "wizard_delete_data",
+                "label": "是否删除应用数据（数据库、设置、日志）？媒体目录里已下载的字幕文件和媒体文件不会被删除。",
+                "initValue": "no",
+                "options": [
+                    {
+                        "label": "是",
+                        "value": "yes"
+                    },
+                    {
+                        "label": "否",
+                        "value": "no"
+                    }
+                ],
+                "rules": [
+                    {
+                        "required": true,
+                        "message": "请选择是否要删除应用数据"
+                    }
+                ]
+            }
+        ]
+    }
+]

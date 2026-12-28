@@ -1,0 +1,16 @@
+appname=SubHunter
+version=1.0.5
+display_name=字幕猎手
+desc=装在飞牛 NAS 上的原生字幕自动下载工具：聚合搜索 Subf2m、SubtitleCat、SubHD、OpenSubtitles、SubDL、ASSRT、字幕库等字幕站，实时监控并定时扫描媒体目录与 .strm 文件，自动匹配并下载简体/繁体/英文/双语字幕；已处理的媒体记录在本地 SQLite 数据库，增量扫描不重复搜索，仅手动「全量扫描」才重新搜索。内置 Python 3.12 运行时，无需 Docker，开箱即用。
+changelog=1.0.5：增强 SubHD Cloudflare 防护应对：SubHD 新增自定义 User-Agent 字段（使用浏览器 cf_clearance Cookie 时必须与浏览器 UA 一致），新增字段修改后客户端自动重建；SubHD 默认站点地址更新为 https://subhd.tv（仍可手动改 subhd.cc / subhdtw.com）；搜索遇到 Cloudflare 人机验证时自动等待重试 2 次（2.5s/5s），仍失败时给出分步解决指引（浏览器同域名过验证复制含 cf_clearance 的 Cookie、填写同浏览器 User-Agent、配置局域网 HTTP 代理）；下载各接口（准备下载/中转页/最终下载/字幕文件）均能识别 Cloudflare 拦截页并提示同一解决步骤。1.0.4：搜索能力全面增强：7 个字幕库统一支持主标题/备选标题/多别名逐个回退搜索（中文优先的 SubHD / ASSRT / 字幕库与英文优先的 Subf2m / SubtitleCat / OpenSubtitles / SubDL 各自按语言排序尝试最多 3-4 个标题；OpenSubtitles / SubDL 带年份无结果时自动去年份重试）；新增 NFO 与目录别名解析（电影 movie.nfo 中文标题 / originaltitle、单集同名 NFO、电视剧 tvshow.nfo / showtitle、剧集目录名与父目录名，过滤 movies/tv 等通用目录名），修复电影 NFO 被误判为剧集及 originaltitle 丢失问题；候选匹配支持全部别名，不再误过滤通过别名搜到的字幕；可选 TMDB 标题补全（设置中填写 API Key 后，纯中文/纯英文单一语言片名自动查询并补全中英文别名，支持 v3 API Key / v4 Bearer Token / 自定义反代地址，内存缓存 7 天，查询失败不影响正常搜索）；媒体任务工具栏新增「重试未找到（N）」按钮，一键把未找到任务按新规则重新排队搜索；任务详情新增搜索标题展示。1.0.3：支持整季合集压缩包字幕：内置静态 7-Zip 解压引擎（7zz，无需 NAS 安装 unrar/p7zip），支持 zip / gzip / tar / rar / 7z 并递归解压最多 3 层嵌套压缩包（如整季合集内每集一个 zip/rar/7z）；解包时保留压缩包内相对路径，按「S01E02 / E02 / EP02 / Episode 2 / 第2集 / 纯数字 02.srt / 每集一个文件夹 / 语言子目录（简体、繁体、中英、English）」准确识别目标剧集与语言；整季合集缺少目标集时明确报错并列出包内已有集数，避免选错集；修复繁简/双语语言标签识别（zh-Hans / zh-Hant / zh-Bi）和 gzip 解压大小限制。1.0.2：修复 SubHD 微信验证拦截：下载遇到微信公众号验证时自动调用 /api/wechat-gate/code 获取 6 位验证数字，提示发送到公众号「火星研究社」，并在「字幕库 → SubHD」新增「微信验证」弹窗（显示数字与二维码、自动轮询解锁状态、持久化 wxg 会话 Cookie 30 天）；修复配置浏览器 Cookie 时会清掉程序微信验证会话 Cookie 的问题；「媒体任务」新增「全部重试」按钮，一键重试全部搜索/下载失败的 failed 任务；修复版本号与文档。1.0.1：严格按飞牛 fnOS 开发规范调整目录与路径：全部使用 TRIM_APPDEST / TRIM_PKGVAR / TRIM_PKGETC / TRIM_PKGHOME / TRIM_PKGTMP / TRIM_SERVICE_PORT / TRIM_USERNAME / TRIM_GROUPNAME 等系统环境变量；数据库与运行数据保存到 TRIM_PKGVAR，日志保存到 TRIM_PKGVAR/logs，临时文件使用 TRIM_PKGTMP，不再使用自建 data 子目录；目录浏览与设置保存仅允许飞牛已授权的共享文件夹（TRIM_DATA_ACCESSIBLE_PATHS / TRIM_DATA_SHARE_PATHS / 飞牛开放 API），不再回退罗列 /vol1 等未授权目录；install_callback / upgrade_callback / uninstall_init 使用 TRIM_USERNAME、TRIM_GROUPNAME 修正属主；manifest 移除已废弃的 arch 字段并规范 key=value 格式。1.0.0：首个版本，聚合 7 个字幕库，支持实时监控、定时增量扫描、SQLite 去重、手动全量扫描重搜、手动搜索下载与中文 Web 控制台。
+source=thirdparty
+platform=x86
+maintainer=SubHunter
+distributor=SubHunter
+os_min_version=1.2.0
+desktop_uidir=ui
+desktop_applaunchname=SubHunter.Application
+ctl_stop=true
+service_port=18768
+checkport=true
+disable_authorization_path=false

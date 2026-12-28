@@ -1,0 +1,21 @@
+#!/bin/bash
+### 升级后：确保 TRIM_PKGVAR 数据目录存在且属主正确、内置运行时与程序文件可读可执行（不覆盖任何已有数据）
+APP_DIR="${TRIM_APPDEST:-}"
+CMD_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+RUN_USER="${TRIM_USERNAME:-subhunter}"
+RUN_GROUP="${TRIM_GROUPNAME:-subhunter}"
+if [ -n "$APP_DIR" ] && [ -d "$APP_DIR" ]; then
+    chmod +x "${APP_DIR}/runtime/bin/python3.12" 2>/dev/null || true
+    chmod -R a+rX "${APP_DIR}/runtime" "${APP_DIR}/subhunter" "${APP_DIR}/ui" 2>/dev/null || true
+    chmod +x "${APP_DIR}/subhunter/tools/"* 2>/dev/null || true
+fi
+[ -n "$CMD_DIR" ] && chmod +x "${CMD_DIR}/"* 2>/dev/null || true
+mkdir -p "${TRIM_PKGVAR}" "${TRIM_PKGVAR}/logs" "${TRIM_PKGTMP:-${TRIM_PKGVAR}/tmp}" 2>/dev/null || true
+for d in "${TRIM_PKGVAR}" "${TRIM_PKGVAR}/logs" "${TRIM_PKGTMP:-${TRIM_PKGVAR}/tmp}"; do
+    [ -d "$d" ] && chown -R "${RUN_USER}:${RUN_GROUP}" "$d" 2>/dev/null || true
+done
+# 兼容旧版 ${TRIM_PKGVAR}/data 布局：仅当新位置尚无数据库时迁移
+if [ -f "${TRIM_PKGVAR}/data/subhunter.db" ] && [ ! -f "${TRIM_PKGVAR}/subhunter.db" ]; then
+    cp -a "${TRIM_PKGVAR}/data/." "${TRIM_PKGVAR}/" 2>/dev/null || true
+fi
+exit 0
