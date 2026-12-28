@@ -40,7 +40,7 @@ class ZimukuProvider(Provider):
         low = (text or "")[:6000].lower()
         if any(k in low for k in _BLOCK_HINTS) and ("subtitle" not in low[:500] or "访问认证" in low):
             raise ProviderError(
-                "字幕库触发了站点访问认证 / 人机验证（WAF）。请在字幕库配置中填写浏览器 Cookie，或更换可用域名后重试",
+                "站点需要验证，请更新 Cookie 或更换域名",
                 kind="blocked",
             )
         if status in (403, 429, 503):
@@ -242,7 +242,7 @@ class ZimukuProvider(Provider):
         head = resp.data[:512].lstrip().lower()
         if "text/html" in ctype or head.startswith((b"<!doctype", b"<html")):
             self._check_block(resp.data[:8000].decode("utf-8", "ignore"), 200)
-            raise ProviderError("字幕库返回了网页而不是字幕文件（可能需要在配置中填写 Cookie）", kind="blocked")
+            raise ProviderError("未收到字幕文件，请检查 Cookie", kind="blocked")
         disp = resp.header("Content-Disposition") or ""
         filename = ""
         found = re.search(r'filename\*?=(?:UTF-8\'[^\']*\'|")?([^";]+)', disp, re.I)
@@ -260,9 +260,9 @@ class ZimukuProvider(Provider):
             resp = self.client().request("GET", self._domain() + "/", headers=self._headers())
             text = resp.text or ""
             if any(k in text[:6000].lower() for k in _BLOCK_HINTS):
-                return {"ok": False, "message": "站点被访问认证/WAF 拦截，请更换域名或填写浏览器 Cookie（该字幕库为实验性来源）"}
+                return {"ok": False, "message": "站点需要验证，请更新 Cookie 或更换域名"}
             if resp.status >= 400:
-                return {"ok": False, "message": f"站点返回 HTTP {resp.status}（该字幕库为实验性来源，可尝试更换域名）"}
-            return {"ok": True, "message": "站点可访问（实验性来源，页面结构可能变化导致解析失败）"}
+                return {"ok": False, "message": f"站点返回 HTTP {resp.status}，请检查域名"}
+            return {"ok": True, "message": "连接正常"}
         except Exception as exc:
             return {"ok": False, "message": f"无法访问：{exc}"}

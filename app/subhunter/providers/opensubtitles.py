@@ -34,7 +34,7 @@ class OpenSubtitlesProvider(Provider):
     def _headers(self, auth: bool = True) -> dict[str, str]:
         api_key = self.cfg("api_key")
         if not api_key:
-            raise ProviderError("未配置 OpenSubtitles API Key（在 opensubtitles.com 个人中心免费申请）", kind="config")
+            raise ProviderError("请填写 API Key", kind="config")
         h = {
             "Api-Key": api_key,
             "User-Agent": f"SubHunter v{__version__}",
@@ -256,7 +256,7 @@ class OpenSubtitlesProvider(Provider):
 
     def test(self) -> dict[str, Any]:
         if not self.cfg("api_key"):
-            return {"ok": False, "message": "未配置 API Key：请到 opensubtitles.com 个人中心免费申请"}
+            return {"ok": False, "message": "请填写 API Key"}
         try:
             resp = self.client().request(
                 "GET", "/api/v1/subtitles",
@@ -269,7 +269,7 @@ class OpenSubtitlesProvider(Provider):
                 return {"ok": False, "message": f"接口返回 HTTP {resp.status}"}
             data = resp.json()
             total = data.get("total_count", len(data.get("data") or [])) if isinstance(data, dict) else 0
-            msg = f"API 连接正常，测试搜索返回 {total} 条结果"
+            msg = f"连接正常，找到 {total} 条结果"
             if self.cfg("username") and self.cfg("password"):
                 self._login(force=True)
                 msg += "；账号登录成功"

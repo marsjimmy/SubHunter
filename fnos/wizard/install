@@ -1,22 +1,18 @@
 [
     {
-        "stepTitle": "欢迎安装 字幕猎手 SubHunter",
+        "stepTitle": "安装字幕猎手",
         "items": [
             {
                 "type": "tips",
-                "helpText": "字幕猎手是装在飞牛 NAS 上的原生字幕自动下载工具：聚合搜索 Subf2m、SubtitleCat、SubHD、OpenSubtitles、SubDL、ASSRT、字幕库等字幕站，支持 API Key / 账号密码 / Cookie / Token 配置。"
+                "helpText": "安装后，从飞牛桌面打开「字幕猎手」。默认端口为 18768。"
             },
             {
                 "type": "tips",
-                "helpText": "本安装包已内置 Python 3.12 运行时，无需在 NAS 上额外安装 Python 或 Docker。"
+                "helpText": "在飞牛「应用设置 → 文件夹授权」中，为媒体目录授予读写权限。"
             },
             {
                 "type": "tips",
-                "helpText": "安装完成后打开桌面上的「字幕猎手」图标进入 Web 控制台（端口 18768）。首次使用请先在「设置」中添加媒体目录并授权访问（飞牛「应用设置 → 文件夹授权」选择媒体目录），再到「字幕库」页按需配置账号/密钥。"
-            },
-            {
-                "type": "tips",
-                "helpText": "默认实时监控媒体目录并每 6 小时定时增量扫描；已下载和未找到的记录保存在本地数据库，不会重复搜索，只有手动点击「全量扫描」才会重新搜索全部媒体。"
+                "helpText": "在字幕猎手的「设置」中添加媒体目录。保存后自动扫描，以后每 6 小时检查一次。"
             }
         ]
     }

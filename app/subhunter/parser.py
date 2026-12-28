@@ -8,6 +8,8 @@ import urllib.parse
 from dataclasses import dataclass, field, asdict
 from typing import Any
 
+from . import gateway
+
 # 主流视频后缀 + .strm（飞牛影视 / Emby 等生成的媒体重定向文件）
 VIDEO_EXTS = {
     ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".ts", ".m2ts", ".mts", ".rmvb",
@@ -717,7 +719,7 @@ def read_nfo_for(media_path: str) -> dict[str, Any]:
     movie_nfo: dict[str, Any] = {}
     seen: set[str] = set()
     for cand in candidates:
-        if not cand or cand in seen or not os.path.isfile(cand):
+        if not cand or cand in seen or not os.path.isfile(cand) or not gateway.can_access(cand):
             continue
         seen.add(cand)
         data = _parse_nfo_file(cand)
@@ -805,6 +807,14 @@ def subtitle_format_of(filename: str) -> str:
     return ext or "srt"
 
 
+def valid_naming_template(template: str) -> bool:
+    """只接受界面列出的变量，防止把格式说明或路径当成文件名。"""
+    if not template.endswith(".{ext}") or len(template) > 120:
+        return False
+    literal = re.sub(r"\{(?:name|lang|title|provider|ext)\}", "", template)
+    return not re.search(r"[{}\\/\x00-\x1f]", literal)
+
+
 def output_subtitle_path(
     media_path: str,
     language: str,
@@ -825,13 +835,10 @@ def output_subtitle_path(
     lang = lang_short(language)
     if naming == "same":
         filename = f"{stem}.{ext}"
-    elif naming == "custom" and template:
-        try:
-            filename = template.format(
-                name=stem, lang=lang, ext=ext, provider=provider, title=(title or "").replace("/", " "),
-            )
-        except Exception:
-            filename = f"{stem}.{lang}.{ext}"
+    elif naming == "custom" and valid_naming_template(template):
+        filename = template.format(
+            name=stem, lang=lang, ext=ext, provider=provider, title=(title or "").replace("/", " "),
+        )
     else:
         filename = f"{stem}.{lang}.{ext}"
     filename = filename.replace("/", "_").replace("\x00", "")

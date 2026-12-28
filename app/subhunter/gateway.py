@@ -81,7 +81,7 @@ def _fnos_shared_folders_from_api() -> list[str] | None:
         inner = data.get("data")
         if isinstance(inner, dict) and isinstance(inner.get("paths"), list):
             return [str(item).strip() for item in inner["paths"] if isinstance(item, str) and str(item).strip()]
-        return []
+        return None
     except Exception:
         return None
     finally:
@@ -133,7 +133,7 @@ def shared_folders(force: bool = True) -> tuple[list[str], str, str]:
     if not force:
         with _AUTH_LOCK:
             if now < float(_AUTH_CACHE.get("expires") or 0):
-                return list(_AUTH_CACHE["paths"]), _AUTH_CACHE["source"], "cached"
+                return list(_AUTH_CACHE["paths"]), _AUTH_CACHE["source"], _AUTH_CACHE.get("note", "")
     note = ""
     api_paths = _fnos_shared_folders_from_api()
     source = ""
@@ -143,32 +143,31 @@ def shared_folders(force: bool = True) -> tuple[list[str], str, str]:
         if api_paths:
             source = "api"
         else:
-            note = "飞牛开放 API 返回空列表（应用尚未在「应用中心 → 权限/文件夹授权」中授权任何共享文件夹）"
+            note = "请先在飞牛「应用设置 → 文件夹授权」中添加媒体目录。"
     else:
-        if _trim_api_token():
-            note = "无法连接飞牛开放 API（仅飞牛 NAS 安装环境可用）"
+        # 旧版系统仅提供环境变量或配置。API 已明确返回空列表时尊重撤销授权。
+        paths = _split_paths(os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS") or "")
+        if not paths:
+            paths = _split_paths(os.environ.get("TRIM_DATA_SHARE_PATHS") or "")
+        if paths:
+            source = "env"
         else:
-            note = "未检测到飞牛开放 API 环境变量（仅飞牛 NAS 安装环境可用）"
-    env_paths = _split_paths(os.environ.get("TRIM_DATA_ACCESSIBLE_PATHS") or "")
-    if not env_paths:
-        env_paths = _split_paths(os.environ.get("TRIM_DATA_SHARE_PATHS") or "")
-    if env_paths:
-        paths.extend(env_paths)
-        source = (source + "+env") if source else "env"
-    if not paths:
-        conf_paths = _settings_conf_paths()
-        if conf_paths:
-            paths.extend(conf_paths)
-            source = "settings.conf"
+            paths = _settings_conf_paths()
+            if paths:
+                source = "settings.conf"
+            elif is_fnos_runtime():
+                note = "未获取到授权目录，请检查飞牛的文件夹授权后刷新。"
     dedup: list[str] = []
     seen: set[str] = set()
     for item in paths:
-        item = item.strip().rstrip("/") or "/"
-        if item != "/" and item not in seen:
+        item = os.path.normpath(item.strip())
+        if not os.path.isabs(item) or "\x00" in item or _is_sensitive(os.path.realpath(item)):
+            continue
+        if os.path.realpath(item) != "/" and item not in seen:
             seen.add(item)
             dedup.append(item)
     with _AUTH_LOCK:
-        _AUTH_CACHE.update({"expires": now + 10.0, "paths": dedup, "source": source or "none"})
+        _AUTH_CACHE.update({"expires": now + 10.0, "paths": dedup, "source": source or "none", "note": note})
     return dedup, source or "none", note
 
 
@@ -185,8 +184,27 @@ def app_username() -> str:
 
 
 def path_in_roots(path: str, roots: list[str]) -> bool:
+    """路径和链接解析后的真实位置都要在同一授权目录内。"""
+    if not os.path.isabs(path) or "\x00" in path or ".." in path.split("/"):
+        return False
     norm = os.path.normpath(path)
-    return any(norm == r or norm.startswith(r.rstrip("/") + "/") for r in roots)
+    real = os.path.realpath(path)
+    if _is_sensitive(norm) or _is_sensitive(real):
+        return False
+    for root in roots:
+        base = os.path.normpath(root)
+        if norm == base or norm.startswith(base.rstrip("/") + "/"):
+            target = os.path.realpath(base)
+            if target != "/" and (real == target or real.startswith(target + "/")):
+                return True
+    return False
+
+
+def can_access(path: str) -> bool:
+    """每次使用已保存的路径时按当前授权复查，兼容本地开发环境。"""
+    if not is_fnos_runtime():
+        return True
+    return path_in_roots(path, allowed_roots()[0])
 
 
 def allowed_roots() -> tuple[list[str], str, str]:
@@ -195,8 +213,7 @@ def allowed_roots() -> tuple[list[str], str, str]:
         return roots, source, note
     if is_fnos_runtime():
         # 严格遵循飞牛权限模型：未获得用户授权时，不罗列任何用户目录
-        tip = "尚未在飞牛「应用设置 → 文件夹授权」中授权任何文件夹"
-        return [], "none", f"{tip}（{note}）" if note else tip
+        return [], "none", note or "请先在飞牛「应用设置 → 文件夹授权」中添加媒体目录。"
     # 仅本地开发/命令行调试（无 TRIM_* 环境变量）时提供可选目录，便于开发测试
     fallback = []
     for vol in ("/vol1", "/vol2", "/vol3", "/vol4", "/vol5", "/vol6"):
@@ -234,10 +251,8 @@ def fs_list(path: str) -> dict[str, Any]:
     norm = os.path.normpath(path)
     if "\x00" in norm or _is_sensitive(norm):
         raise ValueError("不允许访问该目录")
-    if not any(norm == r or norm.startswith(r.rstrip("/") + "/") for r in roots):
-        if is_fnos_runtime() and not roots:
-            raise ValueError("尚未在飞牛「应用设置 → 文件夹授权」中授权任何文件夹，请授权后再选择目录")
-        raise ValueError("该目录不在飞牛已授权的共享文件夹范围内：" + (note or "请在飞牛应用中心为本应用授权媒体文件夹，或把上级目录加入授权"))
+    if not path_in_roots(norm, roots):
+        raise ValueError(note or "请选择已授权的目录")
     if not os.path.isdir(norm):
         raise ValueError("目录不存在")
     if not os.access(norm, os.R_OK | os.X_OK):
@@ -265,7 +280,7 @@ def fs_list(path: str) -> dict[str, Any]:
         raise ValueError(f"读取目录失败：{exc}") from exc
     entries.sort(key=lambda e: e["name"].lower())
     parent = os.path.dirname(norm)
-    if not any(parent == r or parent.startswith(r.rstrip("/") + "/") for r in roots):
+    if not path_in_roots(parent, roots):
         parent = ""
     return {"path": norm, "parent": parent, "roots": roots, "source": source, "note": note, "entries": entries[:800]}
 
@@ -278,14 +293,12 @@ def fs_check(path: str) -> dict[str, Any]:
         return result
     norm = os.path.normpath(p)
     result["path"] = norm
-    if _is_sensitive(norm):
+    if "\x00" in norm or _is_sensitive(norm) or _is_sensitive(os.path.realpath(norm)):
         result["message"] = "不允许访问系统敏感目录"
         return result
-    if is_fnos_runtime():
-        roots, _source, note = allowed_roots()
-        if not path_in_roots(norm, roots):
-            result["message"] = "目录未在飞牛授权范围内，请先在飞牛「应用设置 → 文件夹授权」中授权该文件夹" + (f"（{note}）" if note else "")
-            return result
+    if not can_access(norm):
+        result["message"] = "目录未授权"
+        return result
     if not os.path.exists(norm):
         result["message"] = "目录不存在"
         return result
@@ -296,11 +309,10 @@ def fs_check(path: str) -> dict[str, Any]:
     result["is_dir"] = True
     result["readable"] = os.access(norm, os.R_OK | os.X_OK)
     result["writable"] = os.access(norm, os.W_OK)
-    user = app_username()
     if not result["readable"]:
-        result["message"] = f"应用没有读取权限，可在 NAS SSH 执行：sudo setfacl -R -m u:{user}:rX <目录>"
+        result["message"] = "缺少读取权限"
     elif not result["writable"]:
-        result["message"] = f"目录可读但不可写（下载字幕需要写权限）：sudo setfacl -R -m u:{user}:rwX <目录>"
+        result["message"] = "只读，无法保存字幕"
     else:
         result["message"] = "目录可访问"
     return result
@@ -314,8 +326,8 @@ def fs_mkdir(path: str) -> dict[str, Any]:
     norm = os.path.normpath(p)
     if _is_sensitive(norm):
         raise ValueError("不允许在该目录创建文件夹")
-    if not any(norm == r or norm.startswith(r.rstrip("/") + "/") for r in roots):
-        raise ValueError("该目录不在飞牛已授权的共享文件夹范围内" + (f"（{note}）" if note else ""))
+    if not path_in_roots(norm, roots):
+        raise ValueError(note or "请选择已授权的目录")
     try:
         os.makedirs(norm, exist_ok=True)
     except OSError as exc:

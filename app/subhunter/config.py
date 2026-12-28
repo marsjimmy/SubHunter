@@ -5,6 +5,7 @@ import copy
 from typing import Any
 
 from .db import Database
+from .parser import valid_naming_template
 from .util import LANG_LABELS
 
 SETTINGS_KEY = "settings"
@@ -45,9 +46,9 @@ PROVIDER_SPECS: list[dict[str, Any]] = [
         "id": "subf2m",
         "name": "Subf2m",
         "badge": "免登录",
-        "description": "老牌国际字幕站，免登录即可搜索与下载，含简中（Chinese BG code）、繁中（Big5）与英文等多语言字幕。",
+        "description": "提供简中、繁中、英文等多语种字幕。",
         "homepage": "https://subf2m.co",
-        "auth_hint": "无需账号，开箱即用。",
+        "auth_hint": "",
         "supports": ["zh-Hans", "zh-Hant", "en", "ja", "ko"],
         "defaults": {"enabled": True, "base_url": "https://subf2m.co", "proxy": ""},
         "fields": [
@@ -59,9 +60,9 @@ PROVIDER_SPECS: list[dict[str, Any]] = [
         "id": "subtitlecat",
         "name": "SubtitleCat",
         "badge": "免登录",
-        "description": "字幕聚合与翻译站，免登录提供大量英文原版及多语言 SRT 直链下载。",
+        "description": "提供原版及翻译字幕，主要为 SRT 格式。",
         "homepage": "https://www.subtitlecat.com",
-        "auth_hint": "无需账号，开箱即用。",
+        "auth_hint": "",
         "supports": ["en", "zh-Hans", "zh-Hant", "ja", "ko"],
         "defaults": {"enabled": True, "base_url": "https://www.subtitlecat.com", "proxy": ""},
         "fields": [
@@ -73,35 +74,36 @@ PROVIDER_SPECS: list[dict[str, Any]] = [
         "id": "subhd",
         "name": "SubHD",
         "badge": "账号 / Cookie",
-        "description": "国内最常用的字幕分享站之一，中文资源丰富。支持邮箱+密码自动登录，或直接粘贴浏览器 Cookie；遇到 Cloudflare 防护时，请粘贴浏览器通过人机验证后的整段 Cookie（需包含 cf_clearance）并填写与浏览器一致的 User-Agent，或配置可用代理；新版下载接口要求微信公众号验证时，点击卡片上的「微信验证」获取 6 位数字并发送到公众号「火星研究社」即可自动解锁（30 天内免验证）。",
+        "description": "可用邮箱登录，也可粘贴 Cookie。两者都填时优先使用 Cookie。",
         "homepage": "https://subhd.tv",
-        "auth_hint": "可填 SubHD 邮箱与密码自动登录；遇到 Cloudflare 防护时优先填写浏览器 Cookie（含 cf_clearance）与同浏览器 User-Agent，必要时在代理地址填写局域网 HTTP 代理；若下载提示微信验证，请点下方「微信验证」按钮，将数字发送到公众号「火星研究社」（只扫码不够）。",
+        "auth_hint": "使用浏览器 Cookie 时，请填写同一浏览器的 User-Agent。下载需要验证时，点「微信验证」。",
         "supports": ["zh-Hans", "zh-Hant", "zh-Bi", "en"],
         "defaults": {"enabled": True, "base_url": "https://subhd.tv", "email": "", "password": "", "cookie": "", "user_agent": "", "proxy": ""},
         "fields": [
-            {"key": "email", "label": "账号（邮箱）", "type": "text", "placeholder": "name@example.com"},
+            {"key": "email", "label": "邮箱", "type": "text", "placeholder": "name@example.com"},
             {"key": "password", "label": "密码", "type": "password", "secret": True, "placeholder": "SubHD 登录密码"},
-            {"key": "cookie", "label": "Cookie（可选，优先于账号密码；过 Cloudflare 时需含 cf_clearance）", "type": "textarea", "secret": True, "placeholder": "浏览器请求头里的整段 Cookie（含 cf_clearance=...）"},
-            {"key": "base_url", "label": "站点地址（备用域名）", "type": "text", "placeholder": "https://subhd.tv"},
-            {"key": "user_agent", "label": "User-Agent（可选；使用浏览器 Cookie 过盾时必填）", "type": "text", "placeholder": "与复制 Cookie 的浏览器完全一致的 User-Agent"},
-            {"key": "proxy", "label": "代理地址（可选；填局域网 HTTP 代理，不能填 127.0.0.1）", "type": "text", "placeholder": "http://192.168.1.2:7890"},
+            {"key": "cookie", "label": "Cookie（可选）", "type": "textarea", "secret": True, "placeholder": "粘贴完整的 Cookie"},
+            {"key": "base_url", "label": "站点地址", "type": "text", "placeholder": "https://subhd.tv"},
+            {"key": "user_agent", "label": "User-Agent", "type": "text", "placeholder": "浏览器的 User-Agent"},
+            {"key": "proxy", "label": "代理地址（可选）", "type": "text", "placeholder": "http://192.168.1.2:7890"},
         ],
     },
     {
         "id": "opensubtitles",
+        "required_secret": "api_key",
         "name": "OpenSubtitles",
-        "badge": "API Key + 账号",
-        "description": "全球最大的字幕库，支持 60+ 语言与精确的剧集/年份匹配。需要在官网免费注册并创建 API Key；填写用户名与密码后可自动登录换取 Token 并计入你的每日下载额度。",
+        "badge": "API Key",
+        "description": "按片名、年份或季集搜索。下载可能需要登录。",
         "homepage": "https://www.opensubtitles.com",
-        "auth_hint": "在 opensubtitles.com 个人中心 → API 客户端创建免费 API Key；建议同时填写用户名密码以登录下载。",
+        "auth_hint": "在个人中心的「API 客户端」创建 API Key。",
         "supports": ["zh-Hans", "zh-Hant", "zh-Bi", "en", "ja", "ko"],
         "defaults": {
             "enabled": True, "base_url": "https://api.opensubtitles.com",
             "api_key": "", "username": "", "password": "", "proxy": "",
         },
         "fields": [
-            {"key": "api_key", "label": "API Key（必填）", "type": "password", "secret": True, "placeholder": "在 OpenSubtitles 个人中心免费申请"},
-            {"key": "username", "label": "用户名（可选）", "type": "text", "placeholder": "OpenSubtitles 账号用户名/邮箱"},
+            {"key": "api_key", "label": "API Key（必填）", "type": "password", "secret": True, "placeholder": "输入 API Key"},
+            {"key": "username", "label": "用户名（可选）", "type": "text", "placeholder": "用户名或邮箱"},
             {"key": "password", "label": "密码（可选）", "type": "password", "secret": True, "placeholder": "OpenSubtitles 密码"},
             {"key": "base_url", "label": "API 地址", "type": "text", "placeholder": "https://api.opensubtitles.com"},
             {"key": "proxy", "label": "代理地址（可选）", "type": "text", "placeholder": "http://192.168.1.2:7890"},
@@ -109,30 +111,32 @@ PROVIDER_SPECS: list[dict[str, Any]] = [
     },
     {
         "id": "subdl",
+        "required_secret": "api_key",
         "name": "SubDL",
         "badge": "API Key",
-        "description": "字幕资源丰富的聚合站，免费账号即可获取 API Key，支持中文、英文等语言以及电影/剧集精确筛选。",
+        "description": "支持多语种电影和剧集字幕。",
         "homepage": "https://subdl.com",
-        "auth_hint": "登录 subdl.com → API 面板免费获取 API Key。",
+        "auth_hint": "登录 SubDL，在 API 面板复制密钥。",
         "supports": ["zh-Hans", "zh-Hant", "en", "ja", "ko"],
         "defaults": {"enabled": True, "base_url": "https://api.subdl.com", "api_key": "", "proxy": ""},
         "fields": [
-            {"key": "api_key", "label": "API Key（必填）", "type": "password", "secret": True, "placeholder": "SubDL 账号面板里的 API Key"},
+            {"key": "api_key", "label": "API Key（必填）", "type": "password", "secret": True, "placeholder": "输入 API Key"},
             {"key": "base_url", "label": "API 地址", "type": "text", "placeholder": "https://api.subdl.com"},
             {"key": "proxy", "label": "代理地址（可选）", "type": "text", "placeholder": "http://192.168.1.2:7890"},
         ],
     },
     {
         "id": "assrt",
+        "required_secret": "token",
         "name": "ASSRT（伪射手）",
         "badge": "API Token",
-        "description": "射手字幕库的继承者，中文字幕质量高。注册后可在用户面板免费查看 API Token（每分钟 20 次配额）。",
+        "description": "以中文字幕为主。",
         "homepage": "https://assrt.net",
-        "auth_hint": "注册 assrt.net → 用户面板（usercp.php）复制 API 密钥 Token。",
+        "auth_hint": "登录 ASSRT，在用户面板复制 API Token。",
         "supports": ["zh-Hans", "zh-Hant", "zh-Bi", "en"],
         "defaults": {"enabled": True, "base_url": "https://api.assrt.net", "token": "", "proxy": ""},
         "fields": [
-            {"key": "token", "label": "API Token（必填）", "type": "password", "secret": True, "placeholder": "assrt.net 用户面板中的 API 密钥"},
+            {"key": "token", "label": "API Token（必填）", "type": "password", "secret": True, "placeholder": "输入 API Token"},
             {"key": "base_url", "label": "API 地址", "type": "text", "placeholder": "https://api.assrt.net"},
             {"key": "proxy", "label": "代理地址（可选）", "type": "text", "placeholder": "http://192.168.1.2:7890"},
         ],
@@ -140,15 +144,15 @@ PROVIDER_SPECS: list[dict[str, Any]] = [
     {
         "id": "zimuku",
         "name": "字幕库（Zimuku）",
-        "badge": "实验性 / Cookie",
-        "description": "老牌中文字幕库。站点域名经常变动且有网站防火墙，建议填写可用域名与浏览器 Cookie 后使用；解析规则可能随站点改版失效。",
+        "badge": "试用",
+        "description": "提供简中、繁中和双语字幕。默认关闭。",
         "homepage": "https://zimuku.org",
-        "auth_hint": "如遇访问验证，请在浏览器完成验证后复制整段 Cookie 粘贴到下方；域名失效时改成最新可用域名。",
+        "auth_hint": "无法访问时，请检查站点地址或更新 Cookie。",
         "supports": ["zh-Hans", "zh-Hant", "zh-Bi"],
         "defaults": {"enabled": False, "base_url": "https://zimuku.org", "cookie": "", "proxy": ""},
         "fields": [
             {"key": "base_url", "label": "站点地址", "type": "text", "placeholder": "https://zimuku.org 或 https://zmk.pw"},
-            {"key": "cookie", "label": "Cookie（推荐）", "type": "textarea", "secret": True, "placeholder": "浏览器请求头里的整段 Cookie"},
+            {"key": "cookie", "label": "Cookie（推荐）", "type": "textarea", "secret": True, "placeholder": "粘贴完整的 Cookie"},
             {"key": "proxy", "label": "代理地址（可选）", "type": "text", "placeholder": "http://192.168.1.2:7890"},
         ],
     },
@@ -183,7 +187,7 @@ def _as_bool(value: Any, default: bool) -> bool:
 def _as_int(value: Any, default: int, lo: int, hi: int) -> int:
     try:
         n = int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return max(lo, min(hi, n))
 
@@ -252,7 +256,7 @@ def sanitize_settings(raw: dict[str, Any], base: dict[str, Any] | None = None) -
         p = raw["manual_dir"].strip()
         cfg["manual_dir"] = p if p.startswith("/") and "\x00" not in p else ""
     if isinstance(raw.get("provider_order"), list):
-        order = [p for p in raw["provider_order"] if p in PROVIDER_IDS]
+        order = list(dict.fromkeys(p for p in raw["provider_order"] if p in PROVIDER_IDS))
         for p in PROVIDER_IDS:
             if p not in order:
                 order.append(p)
@@ -276,6 +280,17 @@ def save_settings(db: Database, patch: dict[str, Any]) -> dict[str, Any]:
     current = load_settings(db)
     merged = dict(current)
     merged.update(patch or {})
+    # 与字幕库密钥一致，只有显式清除才删除已保存的值。
+    if isinstance(patch.get("_clear"), list) and "tmdb_api_key" in patch["_clear"]:
+        merged["tmdb_api_key"] = ""
+    elif str(patch.get("tmdb_api_key") or "").strip() in ("", MASK):
+        merged["tmdb_api_key"] = current["tmdb_api_key"]
+    if merged.get("naming") == "custom" and ("naming" in patch or "naming_template" in patch):
+        template = str(merged.get("naming_template") or "").strip()
+        if "{ext}" not in template:
+            template += ".{ext}"
+        if not template.removesuffix(".{ext}").strip() or not valid_naming_template(template):
+            raise ValueError("命名模板无效，请检查变量和后缀，勿填写路径")
     cfg = sanitize_settings(merged, current)
     db.set_setting(SETTINGS_KEY, cfg)
     return cfg
@@ -355,7 +370,7 @@ def public_provider_specs(db: Database) -> list[dict[str, Any]]:
         item = copy.deepcopy(spec)
         item["config"] = configs[spec["id"]]
         # 标注哪些密钥已设置
-        full = load_provider_configs(db, include_secrets=True)[spec["id"]]
+        full = item["config"]
         item["secrets_set"] = {
             f["key"]: bool(full.get(f["key"])) for f in spec["fields"] if f.get("secret")
         }
@@ -364,7 +379,10 @@ def public_provider_specs(db: Database) -> list[dict[str, Any]]:
 
 
 def public_settings(db: Database) -> dict[str, Any]:
-    return load_settings(db)
+    cfg = load_settings(db)
+    if cfg["tmdb_api_key"]:
+        cfg["tmdb_api_key"] = MASK
+    return cfg
 
 
 def language_options() -> list[dict[str, str]]:

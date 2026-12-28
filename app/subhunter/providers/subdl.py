@@ -30,7 +30,7 @@ class SubDLProvider(Provider):
     def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
         api_key = self.cfg("api_key")
         if not api_key:
-            raise ProviderError("未配置 SubDL API Key（登录 subdl.com 免费获取）", kind="config")
+            raise ProviderError("请填写 API Key", kind="config")
         titles = media.search_titles(prefer="latin")[:3]
         if not titles:
             return []
@@ -185,7 +185,7 @@ class SubDLProvider(Provider):
 
     def test(self) -> dict[str, Any]:
         if not self.cfg("api_key"):
-            return {"ok": False, "message": "未配置 API Key：请登录 subdl.com 在 API 面板免费获取"}
+            return {"ok": False, "message": "请填写 API Key"}
         try:
             resp = self.client().request("GET", "/api/v1/subtitles", params={
                 "api_key": self.cfg("api_key"), "film_name": "Inception", "languages": "EN", "type": "movie",
@@ -196,7 +196,7 @@ class SubDLProvider(Provider):
                 return {"ok": False, "message": f"接口返回 HTTP {resp.status}"}
             data = resp.json()
             if isinstance(data, dict) and data.get("status"):
-                return {"ok": True, "message": f"API 连接正常，测试搜索返回 {len(data.get('subtitles') or [])} 条字幕"}
+                return {"ok": True, "message": f"连接正常，找到 {len(data.get('subtitles') or [])} 条字幕"}
             return {"ok": False, "message": f"返回异常：{(data or {}).get('message') if isinstance(data, dict) else ''}"}
         except Exception as exc:
             return {"ok": False, "message": f"测试失败：{exc}"}

@@ -198,13 +198,19 @@ class Database:
         sql = f"INSERT INTO media({','.join(cols)}) VALUES({placeholders})"
         return self.execute(sql, [data[c] for c in cols])
 
-    def update_media(self, media_id: int, **fields: Any) -> None:
+    def update_media(self, media_id: int, *, expected_status: str | None = None, **fields: Any) -> bool:
         clean = {k: v for k, v in fields.items() if k in MEDIA_COLUMNS}
         if not clean:
-            return
-        clean.setdefault("updated_at", time.time())
+            return False
+        if set(clean) != {"last_scan_at"}:
+            clean.setdefault("updated_at", time.time())
         sets = ",".join(f"{k} = ?" for k in clean)
-        self.execute(f"UPDATE media SET {sets} WHERE id = ?", list(clean.values()) + [media_id])
+        sql = f"UPDATE media SET {sets} WHERE id = ?"
+        params = [*clean.values(), media_id]
+        if expected_status is not None:
+            sql += " AND status = ?"
+            params.append(expected_status)
+        return self.execute(sql, params) > 0
 
     def update_media_by_path(self, path: str, **fields: Any) -> None:
         clean = {k: v for k, v in fields.items() if k in MEDIA_COLUMNS}
@@ -227,7 +233,7 @@ class Database:
         where: list[str] = []
         params: list[Any] = []
         if status and status != "all":
-            if status == "active":
+            if status in ("active", "pending"):
                 where.append("status IN ('pending','searching')")
             elif status == "attention":
                 where.append("status IN ('not_found','failed')")
@@ -268,8 +274,8 @@ class Database:
     def iter_media_for_scan(self, directory: str) -> list[dict[str, Any]]:
         rows = self.query(
             "SELECT id, path, status, fingerprint, subtitle_path, force, error, attempts FROM media "
-            "WHERE path LIKE ?",
-            (directory.rstrip("/") + "/%",),
+            "WHERE instr(path, ?) = 1",
+            (directory.rstrip("/") + "/",),
         )
         return rows
 
@@ -286,8 +292,14 @@ class Database:
         return [int(r["id"]) for r in rows]
 
     def delete_media(self, media_id: int) -> None:
-        self.execute("DELETE FROM subtitles WHERE media_id = ?", (media_id,))
-        self.execute("DELETE FROM media WHERE id = ?", (media_id,))
+        with self._lock:
+            conn = self.connect()
+            try:
+                with conn:
+                    conn.execute("DELETE FROM subtitles WHERE media_id = ?", (media_id,))
+                    conn.execute("DELETE FROM media WHERE id = ?", (media_id,))
+            finally:
+                conn.close()
 
     # ------------------------------------------------------------------
     # 字幕记录
@@ -305,7 +317,7 @@ class Database:
     def list_subtitles(self, media_id: int | None = None, limit: int = 100) -> list[dict[str, Any]]:
         if media_id is not None:
             return self.query(
-                "SELECT * FROM subtitles WHERE media_id = ? ORDER BY downloaded_at DESC LIMIT ?", (media_id, limit)
+                "SELECT * FROM subtitles WHERE media_id = ? ORDER BY downloaded_at DESC, id DESC LIMIT ?", (media_id, limit)
             )
         return self.query("SELECT * FROM subtitles ORDER BY downloaded_at DESC LIMIT ?", (limit,))
 

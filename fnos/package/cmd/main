@@ -17,7 +17,7 @@
 
 APP_DIR="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)}"
 APP_NAME="${TRIM_APPNAME:-SubHunter}"
-APP_VER="${TRIM_APPVER:-1.0.5}"
+APP_VER="${TRIM_APPVER:-1.0.6}"
 RUN_USER="${TRIM_RUN_USERNAME:-${TRIM_USERNAME:-subhunter}}"
 PKGVAR="${TRIM_PKGVAR:-${APP_DIR}/var}"
 PKGHOME="${TRIM_PKGHOME:-${PKGVAR}/home}"
@@ -55,7 +55,10 @@ fail() {
 
 check_process() {
     local pid="$1"
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" != 1 ] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    [ "$(readlink -f "/proc/$pid/exe")" = "$(readlink -f "$PY")" ] &&
+        grep -Fqxz -- subhunter "/proc/$pid/cmdline" 2>/dev/null
 }
 
 status() {
@@ -73,10 +76,11 @@ status() {
 # 用内置 Python 检查 /api/health（不依赖系统 curl）
 health_check() {
     "$PY" - "$PORT" <<'PYEOF'
-import sys, urllib.request
+import json, sys, urllib.request
 try:
-    with urllib.request.urlopen("http://127.0.0.1:%s/api/health" % sys.argv[1], timeout=2) as r:
-        sys.exit(0 if r.status == 200 else 1)
+    local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with local.open("http://127.0.0.1:%s/api/health" % sys.argv[1], timeout=2) as r:
+        sys.exit(0 if r.status == 200 and json.load(r).get("app") == "SubHunter" else 1)
 except Exception:
     sys.exit(1)
 PYEOF
@@ -104,15 +108,15 @@ start_process() {
     fi
 
     if [ ! -x "$PY" ]; then
-        fail "字幕猎手内置运行时缺失：${PY}，请重新安装应用。"
+        fail "缺少 Python 运行时，请重新安装字幕猎手。"
         return 1
     fi
     if [ ! -f "${CODE_DIR}/subhunter/__main__.py" ] || [ ! -f "${CODE_DIR}/web/index.html" ]; then
-        fail "字幕猎手程序文件缺失：${CODE_DIR}，请重新安装应用。"
+        fail "程序文件不完整，请重新安装字幕猎手。"
         return 1
     fi
     if port_busy; then
-        fail "端口 ${PORT} 已被其它程序占用，字幕猎手无法启动。请关闭占用该端口的程序，或设置环境变量 SUBHUNTER_PORT 改用其它端口后重启应用。"
+        fail "端口 ${PORT} 已占用，请修改 SUBHUNTER_PORT 后重启。"
         return 1
     fi
 
@@ -144,16 +148,17 @@ start_process() {
 
     local i=0
     while [ $i -lt 60 ]; do
-        if ! check_process "$pid"; then
+        # nohup 刚启动时还未切换到 Python，先判断存活，服务就绪后再校验身份。
+        if ! kill -0 "$pid" 2>/dev/null; then
             rm -f "$PID_FILE"
             {
-                echo "字幕猎手启动失败：进程已退出（端口 ${PORT}）。最近日志："
+                echo "启动失败，进程已退出（端口 ${PORT}）。"
                 tail -n 25 "$LOG_FILE" 2>/dev/null
             } > "$ERR_FILE"
             log_msg "start failed: process exited"
             return 1
         fi
-        if health_check; then
+        if health_check && check_process "$pid"; then
             log_msg "started ok (pid ${pid})"
             return 0
         fi
@@ -162,10 +167,11 @@ start_process() {
     done
 
     {
-        echo "字幕猎手启动超时：30 秒内健康检查接口未就绪（端口 ${PORT}）。最近日志："
+        echo "启动超时，端口 ${PORT} 未就绪。"
         tail -n 25 "$LOG_FILE" 2>/dev/null
     } > "$ERR_FILE"
     log_msg "start failed: health check timeout"
+    stop_process
     return 1
 }
 
@@ -188,10 +194,6 @@ stop_process() {
             fi
         fi
         rm -f "$PID_FILE"
-    fi
-    # 兜底：pid 文件丢失/升级过，按命令行清理残留的 SubHunter 进程
-    if command -v pkill >/dev/null 2>&1; then
-        pkill -f "${CODE_DIR}.*-m subhunter" 2>/dev/null || true
     fi
     log_msg "stopped"
     return 0

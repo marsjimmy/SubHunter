@@ -164,8 +164,8 @@ class SubtitleCatProvider(Provider):
             resp = self.ensure_ok(self.get("/index.php", params={"search": "Inception"}), "SubtitleCat 搜索")
             found = len(re.findall(r'href="subs/\d+/', resp.text))
             if found:
-                return {"ok": True, "message": f"连接正常，测试搜索返回 {found} 条结果"}
-            return {"ok": False, "message": "站点可访问，但未解析到搜索结果（页面结构可能已变化）"}
+                return {"ok": True, "message": f"连接正常，找到 {found} 条结果"}
+            return {"ok": False, "message": "连接正常，未找到测试字幕"}
         except ProviderError as exc:
             return {"ok": False, "message": exc.message}
         except Exception as exc:

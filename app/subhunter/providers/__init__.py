@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..config import PROVIDER_IDS, load_provider_configs
+from ..config import PROVIDER_IDS, PROVIDER_SPEC_BY_ID
 from .assrt import AssrtProvider
 from .base import DownloadResult, Provider, ProviderContext, ProviderError
 from .opensubtitles import OpenSubtitlesProvider
@@ -36,6 +36,10 @@ def build_providers(
         if not cls:
             continue
         cfg = configs.get(pid) or {}
+        required = PROVIDER_SPEC_BY_ID[pid].get("required_secret")
+        if required and not str(cfg.get(required) or "").strip():
+            # 空密钥的字幕库不参与日常搜索，保留用户的开关设置，仍可单独测试。
+            cfg = {**cfg, "enabled": False}
         result[pid] = cls(cfg, data_dir=data_dir, timeout=timeout)
     return result
 

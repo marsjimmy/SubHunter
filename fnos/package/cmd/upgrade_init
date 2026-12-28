@@ -1,24 +1,14 @@
 #!/bin/bash
+# 数据目录未正确注入时，不能对系统目录执行清理或改属主。
+case "${TRIM_PKGVAR:-}" in
+    /*/*) ;;
+    *) echo "应用数据目录无效" >&2; exit 1 ;;
+esac
+[[ "$(readlink -m -- "$TRIM_PKGVAR")" == /*/* ]] || exit 1
 ### 升级前：平稳停掉旧版本进程，不触碰 ${TRIM_PKGVAR} 下的用户数据（数据库、设置、日志）
-APP_NAME="${TRIM_APPNAME:-SubHunter}"
-PID_FILE="${TRIM_PKGVAR}/${APP_NAME}.pid"
-if [ ! -f "$PID_FILE" ] && [ -f "${TRIM_PKGVAR}/app.pid" ]; then
-    PID_FILE="${TRIM_PKGVAR}/app.pid"
-fi
-if [ -f "$PID_FILE" ]; then
-    pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-        kill -TERM "$pid" 2>/dev/null || true
-        count=0
-        while kill -0 "$pid" 2>/dev/null && [ $count -lt 10 ]; do
-            sleep 1
-            count=$((count + 1))
-        done
-        kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
-    fi
-    rm -f "$PID_FILE"
-fi
-if command -v pkill >/dev/null 2>&1; then
-    pkill -f "${TRIM_APPDEST}/subhunter.*-m subhunter" 2>/dev/null || true
+# 复用主脚本的进程身份检查，避免误停复用了旧 PID 的其它进程。
+CMD_DIR="$(cd "$(dirname "$0")" && pwd)" || exit 1
+if [ -x "$CMD_DIR/main" ] && [ -n "${TRIM_APPDEST:-}" ]; then
+    "$CMD_DIR/main" stop || exit 1
 fi
 exit 0

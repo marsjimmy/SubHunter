@@ -12,12 +12,12 @@
     ignored: { label: "已忽略", cls: "gray" },
   };
   const VIEW_TITLES = {
-    dashboard: ["总览", "自动搜索 · 实时监控 · 增量下载"],
-    tasks: ["媒体任务", "每个媒体文件的历史记录、状态与匹配结果"],
-    manual: ["手动搜索", "跨字幕库搜索候选字幕并手动下载"],
-    providers: ["字幕库", "配置各字幕库的账号、API Key / Token 或 Cookie"],
-    settings: ["设置", "媒体目录、监控、扫描调度与字幕命名"],
-    logs: ["运行日志", "扫描、监控、搜索与下载的详细记录"],
+    dashboard: ["总览", "查看扫描进度和下载记录"],
+    tasks: ["媒体任务", "查看匹配结果，重试或忽略任务"],
+    manual: ["手动搜索", "按片名搜索，选择要下载的字幕"],
+    providers: ["字幕库", "各字幕库单独保存，修改后再测试连接"],
+    settings: ["设置", "管理媒体目录、扫描和下载规则"],
+    logs: ["运行日志", "按级别或类别筛选"],
   };
   const CAT_LABELS = {
     all: "全部", system: "系统", scan: "扫描", watch: "监控", search: "搜索", download: "下载",
@@ -33,7 +33,7 @@
     online: false,
     tasks: {
       status: "all", kind: "", query: "", sort: "updated_desc", page: 1, pageSize: 30,
-      data: null, loading: false, error: "",
+      data: null, loading: false, reload: false, error: "",
     },
     providers: { items: null, loading: false, tests: {} },
     settingsMeta: null,
@@ -126,12 +126,12 @@
     try {
       resp = await fetch(url, opt);
     } catch (err) {
-      throw new Error("无法连接 SubHunter 服务：" + err.message);
+      throw new Error("连接中断，请检查服务是否运行");
     }
     let data = null;
     try { data = await resp.json(); } catch (err) { /* 非 JSON 响应 */ }
-    if (!resp.ok || (data && data.ok === false)) {
-      const msg = (data && (data.error || data.message)) || `请求失败（HTTP ${resp.status}）`;
+    if (!data || !resp.ok || data.ok === false) {
+      const msg = (data && (data.error || data.message)) || (resp.ok ? "服务响应异常，请刷新后重试" : `请求失败（HTTP ${resp.status}）`);
       const e = new Error(msg);
       e.status = resp.status;
       e.data = data;
@@ -226,6 +226,7 @@
   // 全局统计轮询
   // ------------------------------------------------------------------
   async function refreshStats() {
+    const previous = state.stats;
     try {
       const data = await api("GET", "/api/stats");
       state.stats = data.stats;
@@ -237,7 +238,10 @@
     updateDashboardDynamic();
     if (state.view === "tasks") {
       const st = state.stats;
-      if (st && (st.scan.running || st.counts.pending > 0) && !state.tasks.loading) {
+      const counts = state.tasks.data?.counts || {};
+      const changed = st && Object.keys(counts).some(key => st.counts[key] !== counts[key]);
+      if (state.online && st && (st.scan.running || st.counts.pending || previous?.scan.running ||
+          previous?.counts.pending || previous?.last_scan?.ts !== st.last_scan?.ts || changed)) {
         loadTasks(true);
       }
     }
@@ -263,7 +267,7 @@
     const st = state.stats;
     if (!st) return;
     const v = $("#versionText");
-    if (v) v.textContent = `v${st.version || "1.0.5"} · fnOS 原生应用`;
+    if (v) v.textContent = `v${st.version || "1.0.6"}`;
     const badge = $("#navPendingBadge");
     const pending = (st.counts && st.counts.pending) || 0;
     if (pending > 0) {
@@ -278,7 +282,8 @@
     if (state.view !== "dashboard" || !state.stats) return;
     const root = $("#viewRoot");
     const scan = $("#dashScan", root);
-    if (scan) scan.innerHTML = renderScanBanner();
+    if (!scan) { renderDashboard(root); return; }
+    scan.innerHTML = renderScanBanner();
     const monitor = $("#dashMonitor", root);
     if (monitor) monitor.innerHTML = renderMonitorBody();
     const vals = {
@@ -306,24 +311,29 @@
     const st = state.stats;
     if (!st) return "";
     const scan = st.scan || {};
+    if (!st.media_dirs?.length && !scan.running) return "";
     if (scan.running) {
       const mode = scan.mode === "full" ? "全量" : "增量";
       return `<div class="card scan-banner running">
         <div class="scan-ico">⟳</div>
         <div>
           <div class="scan-title">正在${mode}扫描媒体目录…</div>
-          <div class="scan-meta">已发现 ${scan.scanned || 0} 个媒体文件 · 新增 ${scan.added || 0} · 更新 ${scan.updated || 0} · 重新排队 ${scan.requeued || 0} · 已运行 ${scan.elapsed || 0} 秒</div>
+          <div class="scan-meta">已扫描 ${scan.scanned || 0} 个文件 · 新增 ${scan.added || 0} · 用时 ${scan.elapsed || 0} 秒</div>
         </div>
       </div>`;
     }
-    const last = st.last_scan || scan || {};
-    const msg = scan.message || last.message || "尚未执行扫描";
-    const ts = last.ts || scan.finished_at;
-    return `<div class="card scan-banner">
-      <div class="scan-ico">✓</div>
+    const last = scan.finished_at ? scan : st.last_scan;
+    const ts = last?.finished_at || last?.ts;
+    const warning = !!last?.errors?.length;
+    const detail = [];
+    if (ts) detail.push(fmtShortTime(ts));
+    if (st.queue_size) detail.push(`排队 ${st.queue_size}`);
+    if (warning) detail.push('<a href="#logs" data-action="go" data-view="logs">查看运行日志</a>');
+    return `<div class="card scan-banner${warning ? " warning" : ""}">
+      <div class="scan-ico">${warning ? "!" : ts ? "✓" : "…"}</div>
       <div>
-        <div class="scan-title">${esc(msg)}</div>
-        <div class="scan-meta">${ts ? "上次扫描：" + fmtTime(ts) : "尚未扫描"} · 当前队列 ${st.queue_size || 0} · 并发工作线程 ${st.workers || 0}</div>
+        <div class="scan-title">${esc(last?.message || "尚未扫描，点击「增量扫描」开始")}</div>
+        ${detail.length ? `<div class="scan-meta">${detail.join(" · ")}</div>` : ""}
       </div>
     </div>`;
   }
@@ -333,19 +343,21 @@
     if (!st) return "";
     const cfg = st.settings || {};
     const w = st.watcher || {};
-    const sc = st.scan || {};
     let watchText;
     if (!cfg.watch_enabled) watchText = "已关闭";
     else if (!w.enabled) watchText = "已关闭";
-    else if (w.available) watchText = `<span class="pill green">inotify</span> 运行中，监听 ${w.watched_dirs || 0} 个目录，累计事件 ${w.events || 0}`;
-    else watchText = `<span class="pill amber">轮询兜底</span> 每分钟级兜底扫描`;
+    else if (!st.media_dirs?.length) watchText = "未添加目录";
+    else if (!w.thread_alive) watchText = "监控未启动";
+    else if (!st.media_dirs.some((d) => d.readable)) watchText = "目录不可读";
+    else if (w.available) watchText = `<span class="pill green">运行中</span> ${w.watched_dirs || 0} 个目录`;
+    else watchText = `<span class="pill amber">轮询</span> 每 ${cfg.poll_interval_seconds || 30} 秒检查一次`;
     const interval = Number(cfg.scan_interval_minutes || 0);
     let schedText = "已关闭";
     if (cfg.scan_enabled && interval > 0) {
-      schedText = `每 ${interval} 分钟`;
-      if (st.next_scan_at) schedText += ` · 下次约 ${fmtTime(st.next_scan_at)}`;
+      schedText = interval % 60 === 0 ? `每 ${interval / 60} 小时` : `每 ${interval} 分钟`;
+      if (st.next_scan_at) schedText += ` · 下次约 ${fmtShortTime(st.next_scan_at)}`;
     } else if (cfg.scan_enabled) {
-      schedText = "仅手动 / 实时监控触发";
+      schedText = "已关闭";
     }
     const dirs = (st.media_dirs || []).map((d) => {
       let tag = `<span class="pill red">不可访问</span>`;
@@ -358,7 +370,7 @@
       <dl class="kv">
         <dt>实时监控</dt><dd>${watchText}</dd>
         <dt>定时扫描</dt><dd>${esc(schedText)}</dd>
-        <dt>字幕命名</dt><dd>${esc((st.languages || []).map(langLabel).join(" / ") || "—")} · 自动阈值 ${cfg.auto_threshold ?? "—"}</dd>
+        <dt>字幕语言</dt><dd>${esc((cfg.languages || []).map(langLabel).join(" / ") || "—")} · 最低 ${cfg.auto_threshold ?? "—"} 分</dd>
         <dt>数据目录</dt><dd class="mono" style="font-size:12px">${esc(st.data_dir || "")}</dd>
       </dl>
       <div style="margin-top:12px">
@@ -393,11 +405,11 @@
       <div id="dashScan">${renderScanBanner()}</div>
       ${noDirs ? renderOnboarding() : ""}
       <div class="grid stats-grid section">
-        <div class="card stat-card gray"><span class="label">媒体总数</span><span class="val" id="stat-total">${c.all || 0}</span><span class="sub">数据库已记录</span></div>
+        <div class="card stat-card gray"><span class="label">媒体总数</span><span class="val" id="stat-total">${c.all || 0}</span><span class="sub">已扫描入库</span></div>
         <div class="card stat-card green"><span class="label">已下载</span><span class="val" id="stat-downloaded">${c.downloaded || 0}</span><span class="sub" id="statToday">今日自动下载 ${st.downloaded_today || 0} 条</span></div>
-        <div class="card stat-card blue"><span class="label">待处理</span><span class="val" id="stat-pending">${c.pending || 0}</span><span class="sub">等待搜索/下载</span></div>
-        <div class="card stat-card amber"><span class="label">未找到</span><span class="val" id="stat-notfound">${c.not_found || 0}</span><span class="sub">增量扫描不会重复搜</span></div>
-        <div class="card stat-card gray"><span class="label">已跳过</span><span class="val" id="stat-skipped">${c.skipped || 0}</span><span class="sub">已有字幕/规则跳过</span></div>
+        <div class="card stat-card blue"><span class="label">待处理</span><span class="val" id="stat-pending">${c.pending || 0}</span><span class="sub">排队或搜索中</span></div>
+        <div class="card stat-card amber"><span class="label">未找到</span><span class="val" id="stat-notfound">${c.not_found || 0}</span><span class="sub">需手动重搜</span></div>
+        <div class="card stat-card gray"><span class="label">已跳过</span><span class="val" id="stat-skipped">${c.skipped || 0}</span><span class="sub">已有字幕或已排除</span></div>
         <div class="card stat-card red"><span class="label">失败</span><span class="val" id="stat-failed">${c.failed || 0}</span><span class="sub">可在任务中重试</span></div>
       </div>
       <div class="overview-grid">
@@ -415,7 +427,7 @@
         </div>
         <div class="grid" style="gap:14px;align-content:start">
           <div class="card card-pad">
-            <div class="card-head"><h3>最近下载的字幕</h3><span class="spacer"></span>
+            <div class="card-head"><h3>最近下载</h3><span class="spacer"></span>
               <button class="btn btn-sm btn-ghost" data-action="go" data-view="tasks">全部任务 →</button></div>
             <div id="recentSubs"><div class="loading">加载中…</div></div>
           </div>
@@ -432,11 +444,11 @@
 
   function renderOnboarding() {
     return `<div class="card card-pad section" style="border-color:#bfdbfe;background:linear-gradient(135deg,#eff6ff,#fff)">
-      <div class="card-head" style="margin-bottom:8px"><h3>三步开始自动下载字幕</h3></div>
+      <div class="card-head" style="margin-bottom:8px"><h3>添加媒体目录</h3></div>
       <ol style="margin:0;padding-left:20px;line-height:2;font-size:13.5px;color:var(--text-2)">
-        <li>到 <a href="#settings" data-action="go" data-view="settings">设置</a> 添加飞牛 NAS 上的媒体目录（含 <code>.strm</code> 目录），支持目录浏览与飞牛授权目录自动发现。</li>
-        <li>到 <a href="#providers" data-action="go" data-view="providers">字幕库</a> 检查已启用的来源；Subf2m / SubtitleCat 免登录可直接用，OpenSubtitles / SubDL / ASSRT 填入免费申请的 Key / Token，SubHD 可填账号密码或 Cookie。</li>
-        <li>点击右上角「增量扫描」，之后新文件会被实时监控自动发现、定时任务增量巡检；已下载/未找到的记录不会重复搜索，除非手动「全量扫描」。</li>
+        <li>在飞牛「应用设置 → 文件夹授权」中，给字幕猎手开放媒体目录的读写权限。</li>
+        <li>在 <a href="#providers" data-action="go" data-view="providers">字幕库</a> 选择来源。Subf2m 和 SubtitleCat 无需登录。</li>
+        <li>在 <a href="#settings" data-action="go" data-view="settings">设置</a> 添加媒体目录，保存后自动扫描。</li>
       </ol>
     </div>`;
   }
@@ -447,7 +459,7 @@
     try {
       const data = await api("GET", "/api/subtitles?limit=8");
       const items = data.items || [];
-      if (!items.length) { el.innerHTML = `<div class="muted small" style="padding:8px 0">还没有下载记录</div>`; return; }
+      if (!items.length) { el.innerHTML = `<div class="muted small" style="padding:8px 0">暂无下载记录</div>`; return; }
       el.innerHTML = items.map((s) => `<div style="padding:8px 0;border-bottom:1px dashed var(--border)">
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <span class="pill ${s.manual ? "purple" : "green"}">${s.manual ? "手动" : "自动"}</span>
@@ -526,7 +538,7 @@
       </div>
       <div class="card card-pad">
         <div class="toolbar">
-          <input type="search" id="taskQuery" class="grow" placeholder="搜索片名、文件名、发布名、错误信息…" value="${esc(state.tasks.query)}">
+          <input type="search" id="taskQuery" class="grow" placeholder="搜索片名、文件名或错误信息" value="${esc(state.tasks.query)}">
           <select id="taskKind">
             <option value="">全部类型</option>
             <option value="video" ${state.tasks.kind === "video" ? "selected" : ""}>视频文件</option>
@@ -539,10 +551,10 @@
             <option value="name_desc" ${state.tasks.sort === "name_desc" ? "selected" : ""}>片名 Z→A</option>
           </select>
           <button class="btn" data-action="tasks-refresh">刷新</button>
-          <button class="btn" data-action="tasks-retry-failed" title="把所有搜索/下载失败的任务重新加入处理队列">重试失败${(counts.failed || 0) ? `（${counts.failed}）` : ""}</button>
-          <button class="btn" data-action="tasks-retry-not-found" title="把所有「未找到」任务重新加入队列，按升级后的多标题/别名规则重新搜索">重试未找到${(counts.not_found || 0) ? `（${counts.not_found}）` : ""}</button>
+          <button class="btn" data-action="tasks-retry-failed" title="重试全部失败任务">重试失败${(counts.failed || 0) ? `（${counts.failed}）` : ""}</button>
+          <button class="btn" data-action="tasks-retry-not-found" title="重新搜索所有未找到字幕的任务">重试未找到${(counts.not_found || 0) ? `（${counts.not_found}）` : ""}</button>
         </div>
-        <div id="tasksTable"><div class="loading">加载任务列表中…</div></div>
+        <div id="tasksTable"><div class="loading">正在加载任务…</div></div>
         <div id="tasksPager"></div>
       </div>`;
     if (keepData && state.tasks.data) {
@@ -553,14 +565,19 @@
   }
 
   async function loadTasks(silent) {
-    if (state.tasks.loading) return;
+    if (state.tasks.loading) {
+      state.tasks.reload = true;
+      return;
+    }
     state.tasks.loading = true;
     if (!silent) {
       const host = $("#tasksTable");
-      if (host) host.innerHTML = `<div class="loading">加载任务列表中…</div>`;
+      if (host) host.innerHTML = `<div class="loading">正在加载任务…</div>`;
     }
     try {
-      const data = await api("GET", "/api/tasks?" + tasksQueryString());
+      const query = tasksQueryString();
+      const data = await api("GET", "/api/tasks?" + query);
+      if (query !== tasksQueryString()) return;
       state.tasks.data = data;
       state.tasks.error = "";
       if (state.view === "tasks") {
@@ -586,6 +603,10 @@
       }
     } finally {
       state.tasks.loading = false;
+      if (state.tasks.reload) {
+        state.tasks.reload = false;
+        if (state.view === "tasks") loadTasks(!!state.tasks.data);
+      }
     }
   }
 
@@ -598,7 +619,7 @@
     if (!items.length) {
       host.innerHTML = `<div class="empty"><div class="big">⌕</div>
         <div>没有符合条件的媒体任务</div>
-        <div class="small" style="margin-top:6px">${state.tasks.query || state.tasks.status !== "all" ? "试试切换筛选条件" : "到「设置」添加媒体目录后点击右上角「增量扫描」"}</div>
+        <div class="small" style="margin-top:6px">${state.tasks.query || state.tasks.status !== "all" ? "试试切换筛选条件" : "添加媒体目录并保存后会自动扫描"}</div>
       </div>`;
     } else {
       host.innerHTML = `<div class="table-wrap"><table class="tbl responsive">
@@ -641,9 +662,9 @@
       subCell = `<div class="mono" style="font-size:12px;word-break:break-all">${esc(basename(r.subtitle_path))}</div>
         <div class="muted small">${esc(langLabel(r.subtitle_lang))}${r.subtitle_release ? " · " + esc(r.subtitle_release.slice(0, 70)) : ""}</div>`;
     } else if (r.status === "searching") {
-      subCell = `<span class="muted small">正在搜索字幕库…</span>`;
+      subCell = `<span class="muted small">正在搜索…</span>`;
     } else if (r.status === "pending") {
-      subCell = `<span class="muted small">排队等待处理</span>`;
+      subCell = `<span class="muted small">排队中</span>`;
     } else if (r.error) {
       subCell = `<div class="err-text">${esc(r.error.slice(0, 150))}</div>`;
     } else {
@@ -667,7 +688,7 @@
       <td data-label="操作">
         <div class="actions">
           <button class="btn btn-sm" data-action="task-detail" data-id="${r.id}">详情</button>
-          <button class="btn btn-sm" data-action="task-search" data-id="${r.id}">搜候选</button>
+          <button class="btn btn-sm" data-action="task-search" data-id="${r.id}">搜字幕</button>
           <button class="btn btn-sm btn-primary" data-action="task-retry" data-id="${r.id}">重试</button>
           ${ignoreBtn}
         </div>
@@ -692,7 +713,7 @@
             <dt>搜索标题</dt><dd>${esc([...new Set([m.title, m.alt_title, ...(parsed.aliases || [])].filter(Boolean))].join(" / ") || "—")}</dd>
             <dt>类型</dt><dd>${m.is_tv ? `剧集 S${String(m.season ?? 0).padStart(2, "0")}E${String(m.episode ?? 0).padStart(2, "0")}` : "电影"}${m.year ? ` · ${m.year} 年` : ""}${m.resolution ? ` · ${esc(m.resolution)}` : ""}${m.source ? ` · ${esc(m.source)}` : ""}${m.group_name ? ` · ${esc(m.group_name)}` : ""}</dd>
             <dt>媒体路径</dt><dd class="mono" style="font-size:12px">${esc(m.path)}</dd>
-            ${m.strm_url ? `<dt>STRM 地址</dt><dd class="mono" style="font-size:12px">${esc(m.strm_url)}</dd>` : ""}
+            ${m.strm_url ? `<dt>STRM 来源</dt><dd class="mono" style="font-size:12px">${esc(m.strm_url)}</dd>` : ""}
             <dt>文件大小</dt><dd>${m.kind === "strm" ? "STRM 指针文件" : fmtBytes(m.size)} · 指纹 <span class="mono">${esc(m.fingerprint || "—")}</span></dd>
             <dt>匹配结果</dt><dd>${m.score != null ? `评分 <span class="score ${scoreClass(m.score)}">${Number(m.score).toFixed(1)}</span>` : "无"}${m.provider_name ? ` · ${esc(m.provider_name)}` : ""}</dd>
             ${m.subtitle_path ? `<dt>字幕文件</dt><dd class="mono" style="font-size:12px">${esc(m.subtitle_path)}</dd>` : ""}
@@ -731,9 +752,9 @@
       const foot = `
         <button class="btn btn-danger" data-action="task-delete" data-id="${m.id}">删除记录</button>
         <span style="flex:1"></span>
-        <button class="btn" data-action="task-detail-search" data-id="${m.id}">手动搜候选</button>
+        <button class="btn" data-action="task-detail-search" data-id="${m.id}">手动搜索</button>
         <button class="btn" data-action="task-detail-full" data-id="${m.id}">全量重搜</button>
-        <button class="btn btn-primary" data-action="task-detail-retry" data-id="${m.id}">重新搜索并下载</button>`;
+        <button class="btn btn-primary" data-action="task-detail-retry" data-id="${m.id}">重试</button>`;
       if ($("#modalRoot").hidden) return;
       updateModalBody(body);
       updateModalFoot(foot);
@@ -743,9 +764,13 @@
   }
 
   async function retryTask(id, full) {
+    if (full && state.stats?.settings?.overwrite_existing) {
+      const ok = await confirmDialog("全量重搜", "已开启覆盖，重搜可能替换同名字幕。继续吗？", "重新搜索", true);
+      if (!ok) return;
+    }
     try {
       await api("POST", `/api/tasks/${id}/retry`, { full: !!full });
-      toast(full ? "已加入全量重搜队列" : "已加入重试队列", "ok");
+      toast(full ? "已安排全量重搜" : "已加入重试队列", "ok");
       closeModal();
       await refreshStats();
       if (state.view === "tasks") loadTasks(true);
@@ -753,54 +778,25 @@
     } catch (err) { toast(err.message, "err"); }
   }
 
-  async function retryAllFailed(skipConfirm) {
+  async function retryGroup(status, skipConfirm = false) {
+    const failed = status === "failed";
+    const label = failed ? "失败" : "未找到";
+    const count = state.tasks.data?.counts?.[status] ?? state.stats?.counts?.[status] ?? 0;
     if (!skipConfirm) {
-      const failed = Number((state.tasks.data && state.tasks.data.counts && state.tasks.data.counts.failed)
-        || (state.stats && state.stats.counts && state.stats.counts.failed) || 0);
-      if (!failed) { toast("当前没有失败的任务", "info"); return; }
+      if (!count) { toast("没有需要重试的任务", "info"); return; }
       const ok = await confirmDialog(
-        "全部重试失败任务",
-        `将把 <b>${failed}</b> 个搜索/下载失败的任务重新加入队列并重新搜索、下载字幕。<br><br>已下载的字幕记录不受影响；媒体文件已被删除的任务会自动跳过。确定要继续吗？`,
-        "全部重试",
-        false
+        failed ? "重试失败任务" : "重新搜索",
+        `重新搜索全部 <b>${count}</b> 个「${label}」任务？已移除的文件会跳过。`,
+        failed ? "全部重试" : "重新搜索", false
       );
       if (!ok) return;
     }
     try {
-      const data = await api("POST", "/api/tasks/retry-failed");
+      const path = failed ? "retry-failed" : "retry-not-found";
+      const data = await api("POST", `/api/tasks/${path}`);
       closeModal();
-      if (data.retried > 0) {
-        toast(`已重新排队 ${data.retried} 个失败任务` + (data.skipped ? `，${data.skipped} 个文件已不存在已跳过` : ""), "ok");
-      } else {
-        toast(data.skipped ? `失败任务对应的媒体文件已不存在（${data.skipped} 个）` : "当前没有失败的任务", "info");
-      }
-      await refreshStats();
-      if (state.view === "tasks") loadTasks(true);
-      else if (state.view === "dashboard") loadRecentLogs();
-    } catch (err) { toast(err.message, "err"); }
-  }
-
-  async function retryAllNotFound(skipConfirm) {
-    if (!skipConfirm) {
-      const cnt = Number((state.tasks.data && state.tasks.data.counts && state.tasks.data.counts.not_found)
-        || (state.stats && state.stats.counts && state.stats.counts.not_found) || 0);
-      if (!cnt) { toast("当前没有未找到的任务", "info"); return; }
-      const ok = await confirmDialog(
-        "重试未找到任务",
-        `将把 <b>${cnt}</b> 个「未找到」任务重新加入队列，按多标题/别名搜索规则重新搜索并下载字幕。<br><br>已下载、已跳过和失败任务不受影响；媒体文件已被删除的任务会自动跳过。确定要继续吗？`,
-        "全部重试",
-        false
-      );
-      if (!ok) return;
-    }
-    try {
-      const data = await api("POST", "/api/tasks/retry-not-found");
-      closeModal();
-      if (data.retried > 0) {
-        toast(`已重新排队 ${data.retried} 个未找到任务` + (data.skipped ? `，${data.skipped} 个文件已不存在已跳过` : ""), "ok");
-      } else {
-        toast(data.skipped ? `未找到任务对应的媒体文件已不存在（${data.skipped} 个）` : "当前没有未找到的任务", "info");
-      }
+      const skipped = data.skipped ? `，跳过 ${data.skipped} 个` : "";
+      toast(data.total ? `已加入队列 ${data.retried} 个${skipped}` : "没有需要重试的任务", data.retried ? "ok" : "info");
       await refreshStats();
       if (state.view === "tasks") loadTasks(true);
       else if (state.view === "dashboard") loadRecentLogs();
@@ -817,7 +813,7 @@
   }
 
   async function deleteTask(id) {
-    const ok = await confirmDialog("删除记录", "仅从数据库删除这条媒体任务记录（不会删除媒体文件和已下载的字幕文件）。确定继续吗？", "删除", true);
+    const ok = await confirmDialog("删除记录", "删除这条记录？媒体和字幕文件都会保留。", "删除", true);
     if (!ok) return;
     try {
       await api("DELETE", `/api/tasks/${id}`);
@@ -854,14 +850,14 @@
   function renderManual(root) {
     const m = state.manual;
     const meta = state.settingsMeta;
-    const allLangs = ["zh-Hans", "zh-Bi", "zh-Hant", "en", "ja", "ko"];
+    const allLangs = meta?.valid_languages || Object.keys(LANG_SHORT);
     const selected = m.languages || ((meta && meta.settings && meta.settings.languages) || ["zh-Hans", "zh-Hant", "en"]);
     m.languages = selected;
     const locked = !!m.mediaId;
     const f = m.form;
     const banner = locked ? `<div class="shared-box" style="margin:0 0 12px;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap">
-        <div><strong>针对媒体任务搜索：</strong>${esc(m.mediaLabel)} <span class="muted small">${esc(m.mediaFile || "")}</span></div>
-        <button class="btn btn-sm" type="button" data-action="manual-clear-media">切换为按片名搜索</button>
+        <div><strong>关联任务：</strong>${esc(m.mediaLabel)} <span class="muted small">${esc(m.mediaFile || "")}</span></div>
+        <button class="btn btn-sm" type="button" data-action="manual-clear-media">按片名搜索</button>
       </div>` : "";
     root.innerHTML = `
       <div class="card search-form section">
@@ -869,9 +865,9 @@
           ${banner}
           <div class="form-row">
             <label class="field"><span class="lbl">片名 *</span>
-              <input type="text" data-mfield="title" placeholder="例如：The Wandering Earth II / 流浪地球2" value="${esc(f.title)}" ${locked ? "disabled" : ""}></label>
-            <label class="field"><span class="lbl">备用片名 / 英文名（可选）</span>
-              <input type="text" data-mfield="alt_title" placeholder="中文文件名搭配英文片名可显著提高命中率" value="${esc(f.alt_title)}" ${locked ? "disabled" : ""}></label>
+              <input type="text" data-mfield="title" placeholder="例如 流浪地球2" value="${esc(f.title)}" ${locked ? "disabled" : ""}></label>
+            <label class="field"><span class="lbl">别名或英文名</span>
+              <input type="text" data-mfield="alt_title" placeholder="例如 The Wandering Earth II" value="${esc(f.alt_title)}" ${locked ? "disabled" : ""}></label>
             <label class="field"><span class="lbl">年份（可选）</span>
               <input type="number" data-mfield="year" min="1900" max="2100" placeholder="2023" value="${esc(f.year)}" ${locked ? "disabled" : ""}></label>
             <label class="field"><span class="lbl">类型</span>
@@ -879,9 +875,9 @@
                 <option value="0" ${!f.is_tv ? "selected" : ""}>电影</option>
                 <option value="1" ${f.is_tv ? "selected" : ""}>剧集</option>
               </select></label>
-            <label class="field manual-tv ${f.is_tv ? "" : "hidden"}"><span class="lbl">季（季数）</span>
+            <label class="field manual-tv ${f.is_tv ? "" : "hidden"}"><span class="lbl">季数</span>
               <input type="number" data-mfield="season" min="0" max="99" placeholder="1" value="${esc(f.season)}" ${locked ? "disabled" : ""}></label>
-            <label class="field manual-tv ${f.is_tv ? "" : "hidden"}"><span class="lbl">集（集数）</span>
+            <label class="field manual-tv ${f.is_tv ? "" : "hidden"}"><span class="lbl">集数</span>
               <input type="number" data-mfield="episode" min="0" max="9999" placeholder="1" value="${esc(f.episode)}" ${locked ? "disabled" : ""}></label>
           </div>
           <div style="margin-top:13px">
@@ -932,7 +928,7 @@
     const detail = rejected ? "" : scoreDetailText(c.score_detail);
     const side = rejected ? "" : `<div class="cand-side">
         ${done ? `<span class="pill green">已下载</span><span class="muted small" style="word-break:break-all;max-width:180px;text-align:right">${esc(basename(done.file_path))}</span>`
-          : `<button class="btn btn-primary btn-sm" data-action="manual-download" data-uid="${uid}" ${downloading ? "disabled" : ""}>${downloading ? "下载中…" : "下载此字幕"}</button>`}
+          : `<button class="btn btn-primary btn-sm" data-action="manual-download" data-uid="${uid}" ${downloading ? "disabled" : ""}>${downloading ? "下载中…" : "下载"}</button>`}
       </div>`;
     return `<div class="cand ${rejected ? "rejected" : ""}">
       <div class="cand-score"><div class="num score ${cls}">${scoreTxt}</div><div class="cap">${rejected ? "已排除" : "匹配分"}</div></div>
@@ -951,26 +947,26 @@
 
   function renderManualResult() {
     const m = state.manual;
-    if (m.loading) return `<div class="card"><div class="loading">正在并发搜索已启用的字幕库，请稍候…</div></div>`;
+    if (m.loading) return `<div class="card"><div class="loading">正在搜索字幕…</div></div>`;
     if (m.error) return `<div class="card"><div class="empty"><div class="big">⚠</div>${esc(m.error)}</div></div>`;
     const r = m.result;
-    if (!r) return `<div class="card"><div class="empty"><div class="big">⌕</div><div>输入片名开始搜索，或从「媒体任务」点击「搜候选」</div><div class="small muted" style="margin-top:6px">搜索会聚合所有已启用的字幕库，并按片名、年份、季集、语言、制作组、分辨率等规则打分</div></div></div>`;
+    if (!r) return `<div class="card"><div class="empty"><div class="big">⌕</div><div>输入片名，或在媒体任务中点「搜字幕」</div><div class="small muted" style="margin-top:6px">搜索结果按匹配分排序</div></div></div>`;
     const errs = r.errors || [];
     const cands = r.candidates || [];
     const rej = r.rejected || [];
     const errHtml = errs.length ? `<div class="card card-pad section" style="border-color:#fde68a;background:var(--warn-soft)">
-      <div style="font-weight:650;margin-bottom:6px;color:#92400e">${errs.length} 个字幕库本次请求失败（不影响其他来源）</div>
+      <div style="font-weight:650;margin-bottom:6px;color:#92400e">${errs.length} 个字幕库请求失败</div>
       ${errs.map((e) => `<div style="font-size:12.5px;color:#92400e;padding:2px 0">• <strong>${esc(e.name)}</strong>：${esc(e.message)}</div>`).join("")}
     </div>` : "";
     return `${errHtml}
       <div class="card card-pad">
         <div class="card-head" style="margin-bottom:10px">
           <h3>搜索结果：${esc(r.media.title || "")}</h3>
-          <span class="muted small">收集到 ${r.total} 条原始候选 · 符合规则 ${cands.length} 条 · 自动下载阈值 ${r.threshold}</span>
+          <span class="muted small">共 ${r.total} 条 · 显示 ${cands.length} 条匹配结果</span>
         </div>
         ${cands.length ? `<div class="cand-list">${cands.map((c) => candidateCardHtml(c, false)).join("")}</div>`
-          : `<div class="empty"><div class="big">∅</div>没有通过匹配规则的候选字幕${errs.length ? "（部分字幕库请求失败，见上方提示）" : ""}<div class="small muted" style="margin-top:6px">可以尝试补充英文片名、年份或切换剧集类型后再次搜索</div></div>`}
-        ${rej.length ? `<details class="rej-box"><summary>查看被规则排除的候选（${rej.length} 条，仅供排查）</summary>
+          : `<div class="empty"><div class="big">∅</div>未找到匹配字幕<div class="small muted" style="margin-top:6px">试试其他片名，或核对年份和季集</div></div>`}
+        ${rej.length ? `<details class="rej-box"><summary>未匹配的字幕（${rej.length}）</summary>
           <div class="cand-list" style="margin-top:8px">${rej.map((c) => candidateCardHtml(c, true)).join("")}</div></details>` : ""}
       </div>`;
   }
@@ -982,7 +978,7 @@
     const langs = langEls.length
       ? langEls.filter((el) => el.checked).map((el) => el.value)
       : (m.languages || ((state.settingsMeta && state.settingsMeta.settings.languages) || ["zh-Hans", "zh-Hant", "en"]));
-    if (!langs.length) { toast("请至少选择一种搜索语言", "warn"); return; }
+    if (!langs.length) { toast("请选择字幕语言", "warn"); return; }
     m.languages = langs;
     const payload = { languages: langs };
     if (m.mediaId) {
@@ -1051,7 +1047,7 @@
     const btn = document.querySelector(`[data-action="manual-download"][data-uid="${CSS.escape(uid)}"]`);
     if (btn) {
       btn.disabled = downloading;
-      btn.textContent = downloading ? "下载中…" : "下载此字幕";
+      btn.textContent = downloading ? "下载中…" : "下载";
     }
   }
 
@@ -1084,27 +1080,18 @@
 
   function renderProviderGrid() {
     const items = state.providers.items || [];
-    return `<div class="provider-grid">${items.map(providerCardHtml).join("")}</div>
-      <div class="card card-pad" style="margin-top:14px;background:var(--panel-2)">
-        <div class="muted small" style="line-height:1.9">
-          <strong>说明：</strong>所有字幕库均按各自官网的免费方式接入，不需要付费订阅。<br>
-          • <strong>Subf2m / SubtitleCat</strong>：免登录可直接使用；<br>
-          • <strong>SubHD</strong>：支持邮箱密码自动登录或粘贴浏览器 Cookie；新版下载接口要求微信公众号验证时，请点击 SubHD 卡片上的「微信验证」按钮，把页面生成的 6 位数字发送到公众号「火星研究社」（仅扫码关注不够），程序会自动检测解锁并保存会话 Cookie（30 天有效）；<br>
-          • <strong>OpenSubtitles</strong>：必须填写官网免费申请的 API Key，填写用户名密码可自动登录并计入每日额度；<br>
-          • <strong>SubDL / ASSRT</strong>：填写账号面板里免费的 API Key / Token；<br>
-          • <strong>字幕库（Zimuku）</strong>：实验性来源，站点有 WAF 验证且域名易变化，默认关闭，建议填写可用域名与浏览器 Cookie。
-        </div>
-      </div>`;
+    return `<div class="provider-grid">${items.map(providerCardHtml).join("")}</div>`;
   }
 
   function providerCardHtml(p) {
     const cfg = p.config || {};
     const sec = p.secrets_set || {};
     const testRes = state.providers.tests[p.id];
+    const missingKey = cfg.enabled && p.required_secret && !sec[p.required_secret];
     const fields = (p.fields || []).map((f) => {
       const isSecret = !!f.secret;
       const val = isSecret ? "" : (cfg[f.key] || "");
-      const ph = isSecret && sec[f.key] ? "已设置，留空保持不变（如需修改请重新输入）" : (f.placeholder || "");
+      const ph = isSecret && sec[f.key] ? "留空保留原值" : (f.placeholder || "");
       const tag = isSecret ? (sec[f.key] ? `<span class="secret-tag">已设置</span>` : `<span class="muted small">未设置</span>`) : "";
       const input = f.type === "textarea"
         ? `<textarea data-pf="${esc(f.key)}" placeholder="${esc(ph)}" autocomplete="off">${esc(val)}</textarea>`
@@ -1123,14 +1110,14 @@
           <span class="track"></span>
         </label>
       </div>
-      <div class="provider-desc">${esc(p.description || "")}</div>
-      <div class="provider-hint">💡 ${esc(p.auth_hint || "")}</div>
+      <div class="provider-desc">${esc(p.description || "")}${missingKey ? " 填写密钥后参与搜索。" : ""}</div>
+      ${p.auth_hint ? `<div class="provider-hint">${esc(p.auth_hint)}</div>` : ""}
       <div class="provider-fields">${fields}</div>
       ${testRes ? `<div class="test-result ${testRes.ok ? "ok" : "err"}">${testRes.ok ? "✓ " : "✗ "}${esc(testRes.message || "")}</div>` : ""}
       <div class="provider-foot">
         <button class="btn btn-primary btn-sm" data-action="provider-save" data-pid="${esc(p.id)}">保存</button>
         <button class="btn btn-sm" data-action="provider-test" data-pid="${esc(p.id)}">测试连接</button>
-        ${p.id === "subhd" ? `<button class="btn btn-sm" data-action="provider-subhd-wechat" data-pid="subhd" title="获取微信验证数字并检测解锁状态">微信验证</button>` : ""}
+        ${p.id === "subhd" ? `<button class="btn btn-sm" data-action="provider-subhd-wechat" data-pid="subhd" title="查看微信验证码">微信验证</button>` : ""}
         <span style="flex:1"></span>
         <span class="provider-usage">搜索 ${u.searched || 0} · 下载 ${u.downloaded || 0} · 失败 ${u.failed || 0}</span>
       </div>
@@ -1147,7 +1134,7 @@
     (spec.fields || []).forEach((f) => {
       const input = $(`[data-pf="${f.key}"]`, card);
       if (!input) return;
-      let v = f.type === "textarea" ? input.value.trim() : input.value.trim();
+      const v = input.value.trim();
       if (f.secret && !v) return; // 留空保持原值
       payload[f.key] = v;
     });
@@ -1157,9 +1144,9 @@
       const data = await api("POST", `/api/providers/${pid}`, payload);
       const idx = (state.providers.items || []).findIndex((x) => x.id === pid);
       if (idx >= 0 && data.item) state.providers.items[idx] = { ...state.providers.items[idx], ...data.item };
-      toast(`已保存 ${data.item ? data.item.name : pid} 配置`, "ok");
-      const grid = $("#providerGrid");
-      if (grid) grid.innerHTML = renderProviderGrid();
+      delete state.providers.tests[pid];
+      toast(`${data.item?.name || pid} 已保存`, "ok");
+      if (card.isConnected && idx >= 0) card.outerHTML = providerCardHtml(state.providers.items[idx]);
     } catch (err) {
       toast(err.message, "err");
     } finally {
@@ -1169,12 +1156,12 @@
 
   async function openSubhdWechat() {
     clearSubhdWechatTimer();
-    openModal("SubHD 微信验证", `<div class="loading">获取验证数字中…</div>`, `<button class="btn" data-close="1">关闭</button>`);
+    openModal("SubHD 微信验证", `<div class="loading">正在获取验证码…</div>`, `<button class="btn" data-close="1">关闭</button>`);
     try {
       const data = await api("POST", "/api/providers/subhd/wechat/start");
       if (data.verified) {
-        updateModalBody(`<div class="test-result ok" style="display:block;padding:14px 16px;line-height:1.9;font-size:14px">✓ ${esc(data.message || "当前会话已完成微信验证，30 天内无需再次验证")}</div>`);
-        updateModalFoot(`<button class="btn" data-close="1">关闭</button><button class="btn btn-primary" data-action="tasks-retry-failed-modal">重试全部失败任务</button>`);
+        updateModalBody(`<div class="test-result ok" style="display:block;padding:14px 16px;line-height:1.9;font-size:14px">✓ ${esc(data.message || "微信验证已通过")}</div>`);
+        updateModalFoot(`<button class="btn" data-close="1">关闭</button><button class="btn btn-primary" data-action="tasks-retry-failed-modal">重试失败任务</button>`);
         return;
       }
       const qr = `${data.qr_url || "/api/providers/subhd/wechat/qr"}?t=${Date.now()}`;
@@ -1185,17 +1172,16 @@
             <div class="muted small">公众号「火星研究社」</div>
           </div>
           <div style="flex:1;min-width:230px;font-size:13.5px;line-height:1.9">
-            <div>1. 微信扫码关注公众号「火星研究社」（已关注可跳过）。</div>
-            <div>2. 在公众号里发送下方 6 位数字：</div>
+            <div>微信扫码关注「火星研究社」，向公众号发送以下验证码。</div>
             <div style="margin:10px 0;text-align:center"><span class="mono" style="font-size:30px;font-weight:800;letter-spacing:6px;color:#e5484d;background:var(--panel-2,#f5f7fa);padding:6px 14px;border-radius:10px;display:inline-block">${esc(data.code || "")}</span></div>
-            <div>3. <strong>只扫码关注不够</strong>，必须把这个数字发送到公众号；本应用会自动检测并解锁（数字约 5 分钟内有效）。</div>
-            <div id="subhdWechatStatus" class="muted small" style="margin-top:8px">等待发送数字…（每 3 秒自动检测）</div>
+            <div>验证码约 ${Math.ceil((data.expires_in || 295) / 60)} 分钟有效，发送后自动验证。</div>
+            <div id="subhdWechatStatus" class="muted small" style="margin-top:8px">等待验证…</div>
           </div>
         </div>`);
-      updateModalFoot(`<button class="btn" data-action="provider-subhd-wechat">刷新数字</button><button class="btn" data-close="1">关闭</button>`);
+      updateModalFoot(`<button class="btn" data-action="provider-subhd-wechat">刷新验证码</button><button class="btn" data-close="1">关闭</button>`);
       startSubhdWechatPoll();
     } catch (err) {
-      updateModalBody(`<div class="empty">获取失败：${esc(err.message)}</div>`);
+      updateModalBody(`<div class="empty">${esc(err.message)}</div>`);
       updateModalFoot(`<button class="btn" data-action="provider-subhd-wechat">重试</button><button class="btn" data-close="1">关闭</button>`);
     }
   }
@@ -1213,12 +1199,12 @@
         if (!el) { clearSubhdWechatTimer(); return; }
         if (st.verified) {
           clearSubhdWechatTimer();
-          updateModalBody(`<div class="test-result ok" style="display:block;padding:14px 16px;line-height:1.9;font-size:14px">✓ <strong>微信验证成功！</strong><br>本应用已解锁 SubHD 下载（30 天内无需再次验证）。现在可以点击下方「重试全部失败任务」重新下载之前失败的字幕。</div>`);
-          updateModalFoot(`<button class="btn" data-close="1">关闭</button><button class="btn btn-primary" data-action="tasks-retry-failed-modal">重试全部失败任务</button>`);
-          toast("SubHD 微信验证成功", "ok");
+          updateModalBody(`<div class="test-result ok" style="display:block;padding:14px 16px;line-height:1.9;font-size:14px">微信验证已通过，可以重试下载。</div>`);
+          updateModalFoot(`<button class="btn" data-close="1">关闭</button><button class="btn btn-primary" data-action="tasks-retry-failed-modal">重试失败任务</button>`);
+          toast("SubHD 验证通过", "ok");
           await refreshStats();
         } else {
-          el.textContent = "尚未检测到发送记录，请在公众号发送上面的数字…";
+          el.textContent = "等待验证…";
         }
       } catch (err) {
         const el = $("#subhdWechatStatus");
@@ -1230,6 +1216,10 @@
   async function testProvider(pid) {
     const card = document.querySelector(`[data-provider="${CSS.escape(pid)}"]`);
     const btn = card ? $(`[data-action="provider-test"][data-pid="${CSS.escape(pid)}"]`, card) : null;
+    if (card?.dataset.dirty) {
+      toast("请先保存该字幕库，再测试连接", "warn");
+      return;
+    }
     if (btn) { btn.disabled = true; btn.textContent = "测试中…"; }
     try {
       const data = await api("POST", `/api/providers/${pid}/test`);
@@ -1238,8 +1228,13 @@
       state.providers.tests[pid] = { ok: false, message: err.message };
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = "测试连接"; }
-      const grid = $("#providerGrid");
-      if (grid && state.view === "providers") grid.innerHTML = renderProviderGrid();
+      if (card?.isConnected && !card.dataset.dirty) {
+        const result = state.providers.tests[pid];
+        const box = $(".test-result", card) || document.createElement("div");
+        box.className = "test-result " + (result.ok ? "ok" : "err");
+        box.textContent = result.message;
+        $(".provider-foot", card).before(box);
+      }
     }
   }
 
@@ -1251,7 +1246,7 @@
     try {
       const data = await api("GET", "/api/settings");
       state.settingsMeta = data;
-      state.settingsDraft = deepCopy(data.settings);
+      state.settingsDraft = { ...data.settings, tmdb_api_key: "" };
       const paths = (state.settingsDraft.media_dirs || []).slice();
       if (state.settingsDraft.manual_dir) paths.push(state.settingsDraft.manual_dir);
       await refreshDirChecks(paths);
@@ -1295,12 +1290,12 @@
         <div class="si-text"><div class="si-title">${title}</div><div class="si-desc">${desc}</div></div>
         <div class="si-ctrl" style="width:auto"><label class="switch"><input type="checkbox" data-setting="${key}" ${d[key] ? "checked" : ""}><span class="track"></span></label></div>
       </div>`;
-    const langs = ["zh-Hans", "zh-Bi", "zh-Hant", "en", "ja", "ko"];
+    const langs = meta.valid_languages || Object.keys(LANG_SHORT);
     const dirs = (d.media_dirs || []).map((p) => {
       const c = state.dirChecks[p];
       let tag = `<span class="pill gray">检查中…</span>`;
       if (c) {
-        if (!c.exists) tag = `<span class="pill red">不存在</span>`;
+        if (!c.exists) tag = `<span class="pill red">${esc(c.message || "目录不可用")}</span>`;
         else if (!c.is_dir) tag = `<span class="pill red">不是目录</span>`;
         else if (!c.readable) tag = `<span class="pill red">无读取权限</span>`;
         else if (!c.writable) tag = `<span class="pill amber">只读（无法写入字幕）</span>`;
@@ -1311,15 +1306,15 @@
         <span class="dstate">${tag}</span>
         <button class="btn btn-sm btn-danger" data-action="settings-remove-dir" data-path="${esc(p)}">移除</button>
       </div>`;
-    }).join("") || `<div class="muted small" style="padding:6px 0">还没有添加媒体目录</div>`;
+    }).join("") || `<div class="muted small" style="padding:6px 0">尚未添加目录</div>`;
     const sharedRoots = meta.fs_roots || [];
     const sharedHtml = `<div class="shared-box">
       <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap">
-        <span><strong>飞牛已授权目录</strong> <span class="muted small">来源：${esc(meta.fs_source || "—")}</span></span>
+        <span><strong>${meta.fs_source === "fallback" ? "本地目录" : "已授权目录"}</strong></span>
         <button class="btn btn-sm" type="button" data-action="settings-refresh-shared">刷新</button>
       </div>
       ${meta.fs_note ? `<div class="muted small" style="margin-top:4px">${esc(meta.fs_note)}</div>` : ""}
-      <div class="shared-list">${sharedRoots.length ? sharedRoots.map((p) => `<button type="button" class="shared-chip" data-action="settings-add-dir" data-path="${esc(p)}">＋ ${esc(p)}</button>`).join("") : `<span class="muted small">未发现授权目录，可在下方手动输入路径或使用「浏览…」</span>`}</div>
+      <div class="shared-list">${sharedRoots.length ? sharedRoots.map((p) => `<button type="button" class="shared-chip" data-action="settings-add-dir" data-path="${esc(p)}">＋ ${esc(p)}</button>`).join("") : `<span class="muted small">${meta.fs_note ? "" : "暂未授权任何目录"}</span>`}</div>
     </div>`;
     const mc = d.manual_dir ? state.dirChecks[d.manual_dir] : null;
     let manualTag = "";
@@ -1329,7 +1324,7 @@
       <div class="settings-grid">
         <div class="span2 card card-pad">
           <div class="card-head"><h3>媒体目录</h3><span class="spacer"></span>
-            <span class="muted small">支持普通视频文件与 .strm 文件；字幕会写入媒体同目录</span></div>
+            <span class="muted small">支持视频和 .strm，字幕保存在媒体目录</span></div>
           <div class="dir-list" id="settingsDirList">${dirs}</div>
           <div class="dir-add">
             <input type="text" id="newDirInput" placeholder="输入绝对路径，例如 /vol1/1000/Strm" autocomplete="off">
@@ -1337,19 +1332,19 @@
             <button class="btn btn-primary" type="button" data-action="settings-add-dir-input">添加目录</button>
           </div>
           ${sharedHtml}
-          <div class="set-help">若目录显示「无读取权限」，请在 NAS SSH 执行：<code>sudo setfacl -R -m u:subhunter:rX /你的/媒体目录</code>（写入字幕需要 rwX）。</div>
+          <div class="set-help">保存字幕需要读写权限，可在飞牛「应用设置 → 文件夹授权」中修改。</div>
         </div>
 
         <fieldset class="block">
           <legend>监控与扫描</legend>
           <div class="set-rows">
-            ${switchItem("watch_enabled", "实时监控媒体目录", "使用 inotify 监听新增/移入的视频与 .strm 文件，文件写入完成后自动搜索字幕")}
-            ${switchItem("scan_enabled", "启用定时增量扫描", "定时巡检媒体目录：只处理新文件、变化文件与丢失字幕的任务")}
-            ${switchItem("scan_on_start", "启动时自动扫描", "应用启动后立即执行一次增量扫描")}
-            ${numItem("scan_interval_minutes", "定时扫描间隔（分钟）", "0 表示关闭定时巡检；默认 360 分钟（6 小时）", 0, 43200)}
-            ${numItem("min_file_size_mb", "最小媒体文件大小（MB）", "小于该体积的视频文件视为样片/预告而跳过；.strm 不受此限制", 0, 100000)}
-            ${numItem("stabilize_seconds", "新文件稳定等待（秒）", "实时监控发现文件后等待其大小和修改时间不再变化再处理，避免处理正在复制的文件", 0, 300)}
-            ${numItem("poll_interval_seconds", "轮询兜底间隔（秒）", "inotify 不可用时按此间隔执行增量扫描；可用时作为低频安全巡检", 5, 3600)}
+            ${switchItem("watch_enabled", "实时监控媒体目录", "新文件写入完成后，自动搜索字幕。")}
+            ${switchItem("scan_enabled", "定时增量扫描", "检查新增和变更的文件，补回丢失的字幕。")}
+            ${switchItem("scan_on_start", "启动时自动扫描", "每次启动时做一次增量扫描。")}
+            ${numItem("scan_interval_minutes", "定时扫描间隔（分钟）", "设为 0 关闭定时扫描。", 0, 43200)}
+            ${numItem("min_file_size_mb", "最小媒体文件大小（MB）", "跳过较小的视频，.strm 除外。", 0, 100000)}
+            ${numItem("stabilize_seconds", "写入等待时间（秒）", "文件大小和修改时间稳定后再处理。", 0, 300)}
+            ${numItem("poll_interval_seconds", "轮询间隔（秒）", "实时监控不可用时，按此间隔检查目录。", 5, 3600)}
           </div>
         </fieldset>
 
@@ -1357,23 +1352,22 @@
           <legend>搜索与下载</legend>
           <div class="set-rows">
             <div class="set-item">
-              <div class="si-text"><div class="si-title">偏好语言（按顺序优先）</div><div class="si-desc">会自动补全缺失的语言，例如已有英文但缺中文时只搜索中文</div></div>
+              <div class="si-text"><div class="si-title">字幕语言</div><div class="si-desc">每次自动下载一个最佳匹配，优先查找缺少的语言。</div></div>
             </div>
             <div class="lang-checks" style="padding:2px 0 4px">
               ${langs.map((l) => `<label class="chk"><input type="checkbox" data-lang-check value="${l}" ${(d.languages || []).includes(l) ? "checked" : ""}><span>${esc(langLabel(l))}</span></label>`).join("")}
             </div>
-            ${switchItem("prefer_bilingual", "优先双语字幕", "简英/繁英等双语字幕在评分时获得额外加分")}
-            <div class="set-item">
-              <div class="si-text"><div class="si-title">TMDB 自动补全中英文片名（可选）</div><div class="si-desc">填写免费申请的 TMDB API Key 后：当文件名/NFO/目录只有单一语言标题时，自动查询并补全中英文别名再搜索。不填则完全关闭；Key 可填 v3 API Key 或 v4 Read Access Token，API 地址可改为国内反代</div></div>
-              <div class="si-ctrl wide" style="display:flex;gap:8px;flex-wrap:wrap">
-                <input type="password" data-setting="tmdb_api_key" value="${esc(d.tmdb_api_key || "")}" placeholder="TMDB API Key（留空关闭）" autocomplete="off" style="flex:1;min-width:220px">
-                <input type="text" data-setting="tmdb_api_base" value="${esc(d.tmdb_api_base || "https://api.themoviedb.org/3")}" placeholder="https://api.themoviedb.org/3" autocomplete="off" style="flex:1;min-width:220px">
-              </div>
+            ${switchItem("prefer_bilingual", "优先双语字幕", "匹配时为双语字幕加分。")}
+            <div class="tmdb-settings">
+              <div class="lbl">用 TMDB 补全中英文片名（可选）</div>
+              <input type="password" aria-label="TMDB 密钥" data-setting="tmdb_api_key" value="${esc(d.tmdb_api_key || "")}" placeholder="${meta.settings.tmdb_api_key ? "已设置，留空保留原值" : "v3 API Key 或 v4 访问令牌"}" autocomplete="off">
+              <input type="text" aria-label="TMDB 接口地址" data-setting="tmdb_api_base" value="${esc(d.tmdb_api_base || "")}" placeholder="https://api.themoviedb.org/3">
+              ${meta.settings.tmdb_api_key ? `<label class="chk"><input type="checkbox" data-setting="clearTmdb" ${d.clearTmdb ? "checked" : ""}>保存时清除密钥</label>` : ""}
             </div>
-            ${numItem("auto_threshold", "自动下载阈值（0-100）", "最高匹配分达到阈值才自动下载；调低更容易命中，调高更精确（默认 50）", 0, 100)}
-            ${numItem("workers", "并发任务数", "同时处理的任务数量（1-6），过高可能触发字幕站限流", 1, 6)}
-            ${numItem("max_attempts", "失败自动重试上限", "定时扫描对失败任务最多重试的次数；超过后不再自动重试，可手动重试或全量扫描", 1, 8)}
-            ${numItem("request_timeout", "单次网络请求超时（秒）", "请求字幕库和下载字幕的超时时间", 5, 120)}
+            ${numItem("auto_threshold", "最低匹配分（0–100）", "低于此分数的字幕需手动下载。", 0, 100)}
+            ${numItem("workers", "并发任务数", "遇到限流时可调低。", 1, 6)}
+            ${numItem("max_attempts", "最多尝试次数", "包含首次尝试。达到上限后需手动重试。", 1, 8)}
+            ${numItem("request_timeout", "请求超时（秒）", "适用于搜索和下载。", 5, 120)}
           </div>
         </fieldset>
 
@@ -1381,23 +1375,23 @@
           <legend>字幕命名与文件</legend>
           <div class="set-rows">
             <div class="set-item">
-              <div class="si-text"><div class="si-title">命名方式</div><div class="si-desc">写入媒体同目录，播放器/刮削器按语言自动加载</div></div>
+              <div class="si-text"><div class="si-title">命名方式</div><div class="si-desc">保留语言后缀，方便播放器识别。</div></div>
               <div class="si-ctrl wide">
                 <select data-setting="naming">
-                  <option value="lang" ${d.naming === "lang" ? "selected" : ""}>片名.语言.srt（推荐）</option>
-                  <option value="same" ${d.naming === "same" ? "selected" : ""}>与媒体同名 .srt</option>
+                  <option value="lang" ${d.naming === "lang" ? "selected" : ""}>片名.语言.扩展名</option>
+                  <option value="same" ${d.naming === "same" ? "selected" : ""}>与媒体同名</option>
                   <option value="custom" ${d.naming === "custom" ? "selected" : ""}>自定义模板</option>
                 </select>
               </div>
             </div>
             <div class="set-item" id="tplRow" ${d.naming === "custom" ? "" : "hidden"}>
-              <div class="si-text"><div class="si-title">自定义模板</div><div class="si-desc">可用变量：{name} 媒体名、{lang} 语言代码、{ext} 后缀、{provider} 字幕库、{title} 片名</div></div>
-              <div class="si-ctrl wide"><input type="text" data-setting="naming_template" value="${esc(d.naming_template || "{name}.{lang}.{ext}")}"></div>
+              <div class="si-text"><div class="si-title">自定义模板</div><div class="si-desc">可用 {name} 文件名、{lang} 语言、{provider} 字幕库、{title} 片名。以 .{ext} 结尾。</div></div>
+              <div class="si-ctrl wide"><input type="text" data-setting="naming_template" maxlength="120" value="${esc(d.naming_template || "{name}.{lang}.{ext}")}"></div>
             </div>
-            ${switchItem("convert_utf8", "字幕转 UTF-8 编码", "把 GBK / Big5 / UTF-16 等编码统一转为 UTF-8，避免播放器乱码")}
-            ${switchItem("overwrite_existing", "覆盖已存在的同名字幕", "关闭时保护已有字幕文件；开启后自动下载会覆盖同路径文件")}
+            ${switchItem("convert_utf8", "字幕转 UTF-8 编码", "减少播放器乱码。")}
+            ${switchItem("overwrite_existing", "覆盖同名字幕", "开启后，手动和自动下载都可替换同名字幕。")}
             <div class="set-item">
-              <div class="si-text"><div class="si-title">排除关键词</div><div class="si-desc">文件名包含这些关键词时跳过（英文用逗号或换行分隔），默认排除 sample / trailer / 预告 / 花絮 等</div></div>
+              <div class="si-text"><div class="si-title">排除关键词</div><div class="si-desc">用逗号或换行分隔，匹配的文件会跳过。</div></div>
             </div>
             <textarea data-setting="exclude_keywords" rows="2" placeholder="sample, trailer, 预告, 花絮">${esc((d.exclude_keywords || []).join(", "))}</textarea>
           </div>
@@ -1407,7 +1401,7 @@
           <legend>手动下载目录与其他</legend>
           <div class="set-rows">
             <div class="set-item">
-              <div class="si-text"><div class="si-title">手动下载目录</div><div class="si-desc">「手动搜索」按片名下载时字幕保存到这里（从媒体任务发起的搜索则写入媒体同目录）</div></div>
+              <div class="si-text"><div class="si-title">手动下载目录</div><div class="si-desc">仅用于按片名下载。从任务下载的字幕与媒体放在一起。</div></div>
             </div>
             <div class="dir-add">
               <input type="text" data-setting="manual_dir" value="${esc(d.manual_dir || "")}" placeholder="/vol1/1000/字幕下载" autocomplete="off">
@@ -1423,7 +1417,7 @@
         </fieldset>
       </div>
       <div class="save-bar">
-        <span class="muted small" id="settingsDirtyHint" style="margin-right:auto">修改后请点击右侧保存</span>
+        <span class="muted small" id="settingsDirtyHint" style="margin-right:auto"></span>
         <button class="btn" type="button" data-action="settings-reset">放弃修改</button>
         <button class="btn btn-primary" type="button" data-action="settings-save">保存设置</button>
       </div>`;
@@ -1446,13 +1440,21 @@
   async function saveSettings() {
     readSettingsInputs();
     const d = deepCopy(state.settingsDraft);
+    if (!d.languages.length) { toast("请至少选择一种字幕语言", "warn"); return; }
+    if (d.clearTmdb && d.tmdb_api_key.trim()) { toast("请取消清除密钥，或留空密钥输入框", "warn"); return; }
+    if (d.clearTmdb) d._clear = ["tmdb_api_key"];
+    delete d.clearTmdb;
+    const invalid = $("[data-setting]:invalid");
+    if (invalid) { invalid.reportValidity(); return; }
     const btn = $('[data-action="settings-save"]');
     if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
     try {
       const data = await api("PUT", "/api/settings", d);
-      state.settingsDraft = deepCopy(data.settings);
+      state.settingsDraft = { ...data.settings, tmdb_api_key: "" };
+      state.settingsMeta.settings = data.settings;
+      state.manual.languages = data.settings.languages.slice();
       state.dirChecks = {};
-      if (data.scan && data.scan.started) toast("设置已保存，" + (data.scan.message || "已触发扫描"), "ok");
+      if (data.scan && data.scan.started) toast("设置已保存，" + (data.scan.message || "已开始扫描"), "ok");
       else toast("设置已保存", "ok");
       await loadSettingsData();
       await refreshStats();
@@ -1505,16 +1507,16 @@
     const cur = data.path || "";
     const body = `
       <div class="fs-path">
-        <span class="muted">当前：</span><strong>${esc(cur || "请选择根目录 / 飞牛已授权目录")}</strong>
+        <span class="muted">当前：</span><strong>${esc(cur || "选择目录")}</strong>
       </div>
       ${data.note && !cur ? `<div class="shared-box" style="margin:0 0 10px">${esc(data.note)}</div>` : ""}
       <div class="fs-entries">
         ${entries.length ? entries.map((e) => `<button type="button" class="fs-entry" data-action="fs-enter" data-path="${esc(e.path)}">
             <span>📁</span><span class="fname">${esc(e.name)}</span>
-            <span class="fmeta">${e.readable ? (e.writable ? "可读写" : "只读") : "无权限"} · 点击进入</span>
-          </button>`).join("") : `<div class="muted small" style="padding:14px">此目录下没有子文件夹</div>`}
+            <span class="fmeta">${e.readable ? (e.writable ? "可读写" : "只读") : "无权限"}</span>
+          </button>`).join("") : `<div class="muted small" style="padding:14px">${cur ? "没有子目录" : "没有可选目录"}</div>`}
       </div>
-      <div class="muted small" style="margin-top:8px">提示：只能浏览飞牛已授权给「字幕猎手」的共享文件夹；若目标目录未出现，请到飞牛「应用中心 → 字幕猎手 → 文件夹授权」添加。</div>`;
+      <div class="muted small" style="margin-top:8px">${data.note || cur ? "" : "找不到目录？请检查飞牛的文件夹授权。"}</div>`;
     updateModalBody(body);
     updateModalFoot(`
       ${data.parent !== undefined && cur ? `<button class="btn" data-action="fs-up" data-path="${esc(data.parent || "")}">返回上级</button>` : ""}
@@ -1532,7 +1534,7 @@
     } else {
       d.media_dirs = d.media_dirs || [];
       if (!d.media_dirs.includes(path)) d.media_dirs.push(path);
-      else toast("该目录已在媒体目录列表中", "warn");
+      else toast("目录已添加", "warn");
     }
     closeModal();
     refreshDirChecks([path]).then(() => {
@@ -1543,11 +1545,11 @@
   function addMediaDir(path) {
     path = (path || "").trim();
     if (!path) { toast("请输入目录路径", "warn"); return; }
-    if (!path.startsWith("/")) { toast("请输入以 / 开头的绝对路径", "warn"); return; }
+    if (!path.startsWith("/")) { toast("路径应以 / 开头", "warn"); return; }
     if (path.length > 1) path = path.replace(/\/+$/, "");
     const d = state.settingsDraft;
     d.media_dirs = d.media_dirs || [];
-    if (d.media_dirs.includes(path)) { toast("该目录已添加", "warn"); return; }
+    if (d.media_dirs.includes(path)) { toast("目录已添加", "warn"); return; }
     d.media_dirs.push(path);
     refreshDirChecks([path]).then(() => { if (state.view === "settings") renderView(); });
   }
@@ -1630,7 +1632,9 @@
       if (e.target.id === "sidebarClose" || e.target.id === "sidebarMask") { openSidebar(false); return; }
       if (e.target.id === "btnScanInc") { doScan(false); return; }
       if (e.target.id === "btnScanFull") {
-        const ok = await confirmDialog("全量扫描", "全量扫描会<b>重新搜索并下载</b>数据库中全部媒体（包括已下载过和之前未找到的），且会覆盖本软件此前下载的同名字幕。<br><br>确定要继续吗？", "开始全量扫描", false);
+        const overwrite = !!state.stats?.settings?.overwrite_existing;
+        const warning = overwrite ? "已开启覆盖，同名字幕会被替换。" : "可能更新本应用自动下载的字幕。";
+        const ok = await confirmDialog("全量扫描", `重新搜索所有媒体？已忽略的任务会跳过。<br>${warning}`, "开始扫描", overwrite);
         if (ok) doScan(true);
         return;
       }
@@ -1659,9 +1663,9 @@
           loadTasks();
           break;
         case "tasks-refresh": loadTasks(); break;
-        case "tasks-retry-failed": retryAllFailed(false); break;
-        case "tasks-retry-failed-modal": retryAllFailed(true); break;
-        case "tasks-retry-not-found": retryAllNotFound(false); break;
+        case "tasks-retry-failed": retryGroup("failed"); break;
+        case "tasks-retry-failed-modal": retryGroup("failed", true); break;
+        case "tasks-retry-not-found": retryGroup("not_found"); break;
         case "task-detail": openTaskDetail(id); break;
         case "task-retry": retryTask(id, false); break;
         case "task-retry-full":
@@ -1721,7 +1725,9 @@
             state.settingsMeta.fs_roots = data.paths || [];
             state.settingsMeta.fs_source = data.source || "none";
             state.settingsMeta.fs_note = data.note || "";
-            toast(`已刷新：发现 ${(data.paths || []).length} 个授权目录`, "ok");
+            state.dirChecks = {};
+            await refreshDirChecks([...state.settingsDraft.media_dirs, state.settingsDraft.manual_dir]);
+            toast(`已刷新，共 ${(data.paths || []).length} 个目录`, "ok");
           } catch (err) { toast(err.message, "err"); }
           if (state.view === "settings") renderView();
           break;
@@ -1738,7 +1744,7 @@
         // 日志
         case "logs-refresh": loadLogs(); break;
         case "logs-clear": {
-          const ok = await confirmDialog("清空日志", "确定清空全部运行日志吗？", "清空", true);
+          const ok = await confirmDialog("清空日志", "清空全部运行日志？此操作无法撤销。", "清空", true);
           if (ok) {
             try { await api("POST", "/api/logs/clear"); toast("日志已清空", "ok"); state.logs.items = []; fillLogList(); }
             catch (err) { toast(err.message, "err"); }
@@ -1752,6 +1758,13 @@
     document.addEventListener("input", (e) => {
       const t = e.target;
       if (!t || !t.dataset) return;
+      const providerCard = t.closest("[data-provider]");
+      if (providerCard) {
+        providerCard.dataset.dirty = "1";
+        $(".test-result", providerCard)?.remove();
+        delete state.providers.tests[providerCard.dataset.provider];
+        return;
+      }
       if (t.id === "taskQuery") {
         clearTimeout(state.timers.taskQuery);
         state.tasks.query = t.value;
@@ -1774,13 +1787,13 @@
         else if (key === "exclude_keywords") state.settingsDraft[key] = t.value.split(/[,\n，]+/).map((s) => s.trim()).filter(Boolean);
         else state.settingsDraft[key] = t.value;
         const hint = $("#settingsDirtyHint");
-        if (hint) hint.textContent = "有未保存的修改，请点击「保存设置」";
+        if (hint) hint.textContent = "有未保存的修改";
         return;
       }
       if (t.type === "checkbox" && t.dataset.langCheck !== undefined && state.settingsDraft) {
         state.settingsDraft.languages = $$("[data-lang-check]:checked").map((el) => el.value);
         const hint = $("#settingsDirtyHint");
-        if (hint) hint.textContent = "有未保存的修改，请点击「保存设置」";
+        if (hint) hint.textContent = "有未保存的修改";
       }
     });
 
@@ -1808,7 +1821,7 @@
           if (row) row.hidden = t.value !== "custom";
         }
         const hint = $("#settingsDirtyHint");
-        if (hint) hint.textContent = "有未保存的修改，请点击「保存设置」";
+        if (hint) hint.textContent = "有未保存的修改";
         return;
       }
       if (t.type === "checkbox" && t.dataset.langCheck !== undefined && state.settingsDraft) {
@@ -1856,13 +1869,8 @@
   async function init() {
     bindEvents();
     window.addEventListener("hashchange", onHashChange);
-    // 预先加载设置元数据（手动搜索的语言选项依赖它）
-    try {
-      const data = await api("GET", "/api/settings");
-      state.settingsMeta = data;
-      if (!state.settingsDraft) state.settingsDraft = deepCopy(data.settings);
-      if (!state.manual.languages) state.manual.languages = (data.settings.languages || ["zh-Hans", "zh-Hant", "en"]).slice();
-    } catch (err) { /* 离线时由轮询提示 */ }
+    await loadSettingsData();
+    if (state.settingsDraft) state.manual.languages = state.settingsDraft.languages.slice();
     await refreshStats();
     onHashChange();
     setInterval(refreshStats, 4000);

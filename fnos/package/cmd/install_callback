@@ -1,4 +1,10 @@
 #!/bin/bash
+# 数据目录未正确注入时，不能对系统目录执行清理或改属主。
+case "${TRIM_PKGVAR:-}" in
+    /*/*) ;;
+    *) echo "应用数据目录无效" >&2; exit 1 ;;
+esac
+[[ "$(readlink -m -- "$TRIM_PKGVAR")" == /*/* ]] || exit 1
 ### 安装后：准备 TRIM_PKGVAR 数据目录、按 TRIM_USERNAME/TRIM_GROUPNAME 修正属主并确保内置运行时与生命周期脚本可执行（install_callback 以 root 执行）
 APP_DIR="${TRIM_APPDEST:-}"
 CMD_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
@@ -7,7 +13,7 @@ RUN_GROUP="${TRIM_GROUPNAME:-subhunter}"
 if [ -n "$APP_DIR" ] && [ -d "$APP_DIR" ]; then
     chmod +x "${APP_DIR}/runtime/bin/python3.12" 2>/dev/null || true
     chmod -R a+rX "${APP_DIR}/runtime" "${APP_DIR}/subhunter" "${APP_DIR}/ui" 2>/dev/null || true
-    chmod +x "${APP_DIR}/subhunter/tools/"* 2>/dev/null || true
+    chmod +x "${APP_DIR}/subhunter/subhunter/tools/7zz" 2>/dev/null || true
 fi
 [ -n "$CMD_DIR" ] && chmod +x "${CMD_DIR}/"* 2>/dev/null || true
 mkdir -p "${TRIM_PKGVAR}" "${TRIM_PKGVAR}/logs" "${TRIM_PKGHOME:-${TRIM_PKGVAR}/home}" "${TRIM_PKGTMP:-${TRIM_PKGVAR}/tmp}" 2>/dev/null || true

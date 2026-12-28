@@ -32,7 +32,7 @@ class AssrtProvider(Provider):
     def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
         token = self.cfg("token")
         if not token:
-            raise ProviderError("未配置 ASSRT API Token（注册 assrt.net 后在用户面板获取）", kind="config")
+            raise ProviderError("请填写 API Token", kind="config")
         titles = media.search_titles(prefer="cjk")[:3]
         if not titles:
             return []
@@ -192,7 +192,7 @@ class AssrtProvider(Provider):
 
     def test(self) -> dict[str, Any]:
         if not self.cfg("token"):
-            return {"ok": False, "message": "未配置 API Token：注册 assrt.net 后在用户面板复制"}
+            return {"ok": False, "message": "请填写 API Token"}
         try:
             resp = self.client().request("GET", "/v1/sub/search", params={"token": self.cfg("token"), "q": "Inception", "cnt": 1})
             data = resp.json()

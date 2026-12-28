@@ -22,15 +22,15 @@ from .config import (
     VALID_LANGS,
     default_settings,
     language_options,
-    load_provider_configs,
     load_settings,
     public_provider_specs,
+    public_settings,
     save_provider_config,
     save_settings,
 )
 from .engine import STATUS_LABELS, Engine
 from .providers.base import ProviderError
-from .util import LANG_LABELS, lang_label
+from .util import lang_label
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
 _MIME = {
@@ -104,20 +104,24 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
-            length = 0
-        if length <= 0:
+            length = -1
+        if length < 0 or self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) > 1:
+            self.close_connection = True
+            raise ValueError("请求长度无效")
+        if length == 0:
             return {}
         if length > 4 * 1024 * 1024:
-            raise ValueError("请求体过大")
+            self.close_connection = True
+            raise ValueError("请求超过 4 MB")
         raw = self.rfile.read(length)
         if not raw.strip():
             return {}
         try:
             data = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
-            raise ValueError("请求内容不是合法的 JSON") from exc
+            raise ValueError("JSON 格式有误") from exc
         if not isinstance(data, dict):
-            raise ValueError("请求内容必须是 JSON 对象")
+            raise ValueError("请提交 JSON 对象")
         return data
 
     @staticmethod
@@ -164,10 +168,10 @@ class Handler(BaseHTTPRequestHandler):
             self._err(str(exc), 400)
         except BrokenPipeError:
             pass
-        except Exception as exc:
+        except Exception:
             traceback.print_exc()
             try:
-                self._err(f"服务器内部错误：{exc}", 500)
+                self._err("操作失败，请查看运行日志", 500)
             except Exception:
                 pass
 
@@ -201,6 +205,10 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------------
     def _handle_api(self, method: str, path: str, qs: dict[str, list[str]]) -> None:
         eng = self.engine
+        # HTTP/1.1 复用连接。即使路由不用参数，也要消费本次请求体。
+        body = self._body()
+        if "full" in body and not isinstance(body["full"], bool):
+            raise ValueError("扫描模式无效")
         # --- 基础 ---
         if path == "/api/health" and method == "GET":
             self._ok({"app": APP_ID, "name": APP_NAME, "version": __version__, "time": time.time(), "started_at": eng.started_at})
@@ -259,14 +267,12 @@ class Handler(BaseHTTPRequestHandler):
             mid = int(m.group(1))
             action = m.group(2)
             if action == "retry":
-                body = self._body()
                 self._ok(eng.retry_task(mid, full=bool(body.get("full"))))
             elif action == "ignore":
                 self._ok(eng.ignore_task(mid))
             elif action == "unignore":
                 self._ok(eng.unignore_task(mid))
             else:
-                body = self._body()
                 body["media_id"] = mid
                 self._ok({"result": eng.manual_search(body)})
             return
@@ -278,7 +284,6 @@ class Handler(BaseHTTPRequestHandler):
 
         # --- 扫描 ---
         if path == "/api/scan" and method == "POST":
-            body = self._body()
             full = bool(body.get("full"))
             res = eng.trigger_scan(full, source="manual")
             code = 200 if res.get("started") else 409
@@ -292,16 +297,14 @@ class Handler(BaseHTTPRequestHandler):
 
         # --- 手动搜索 ---
         if path == "/api/search" and method == "POST":
-            body = self._body()
             self._ok({"result": eng.manual_search(body)})
             return
 
         if path == "/api/search/download" and method == "POST":
-            body = self._body()
             search_id = str(body.get("search_id") or "")
             uid = str(body.get("uid") or "")
             if not search_id or not uid:
-                raise ValueError("缺少 search_id 或 uid")
+                raise ValueError("请选择字幕后再下载")
             self._ok(eng.manual_download(search_id, uid))
             return
 
@@ -320,7 +323,6 @@ class Handler(BaseHTTPRequestHandler):
             if pid not in PROVIDER_SPEC_BY_ID:
                 self._err("未知字幕库", 404)
                 return
-            body = self._body()
             save_provider_config(eng.db, pid, body)
             eng.invalidate_providers()
             items = {i["id"]: i for i in public_provider_specs(eng.db)}
@@ -363,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # --- 设置 ---
         if path == "/api/settings" and method == "GET":
-            cfg = load_settings(eng.db)
+            cfg = public_settings(eng.db)
             roots, source, note = gateway.allowed_roots()
             self._ok({
                 "settings": cfg,
@@ -378,10 +380,12 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/settings" and method in ("PUT", "POST"):
-            body = self._body()
+            if "languages" in body and (not isinstance(body["languages"], list)
+                    or not any(lang in VALID_LANGS for lang in body["languages"])):
+                raise ValueError("请至少选择一种字幕语言")
             # 飞牛环境：媒体目录 / 手动下载目录必须位于用户已授权的文件夹范围内
             if gateway.is_fnos_runtime():
-                roots, _source, note = gateway.allowed_roots()
+                roots, _source, _note = gateway.allowed_roots()
                 checked: list[str] = []
                 if isinstance(body.get("media_dirs"), list):
                     checked.extend(str(p) for p in body["media_dirs"] if p)
@@ -392,10 +396,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError(f"目录必须是绝对路径：{raw_dir}")
                     norm_dir = os.path.normpath(raw_dir)
                     if not gateway.path_in_roots(norm_dir, roots):
-                        raise ValueError(
-                            f"目录未在飞牛授权范围内：{raw_dir}。请先在飞牛「应用设置 → 文件夹授权」中授权该文件夹后再添加"
-                            + (f"（{note}）" if note else "")
-                        )
+                        raise ValueError(f"未授权目录 {raw_dir}。请在飞牛「应用设置 → 文件夹授权」中添加。")
             old = load_settings(eng.db)
             new_cfg = save_settings(eng.db, body)
             eng.apply_settings()
@@ -404,7 +405,7 @@ class Handler(BaseHTTPRequestHandler):
             scan = None
             if dirs_changed and new_cfg.get("media_dirs"):
                 scan = eng.trigger_scan(False, source="settings")
-            self._ok({"settings": new_cfg, "scan": scan})
+            self._ok({"settings": public_settings(eng.db), "scan": scan})
             return
 
         # --- 文件系统（目录选择） ---
@@ -413,7 +414,6 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/fs/check" and method == "POST":
-            body = self._body()
             self._ok({"result": gateway.fs_check(str(body.get("path") or ""))})
             return
 
@@ -423,7 +423,6 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/fs/mkdir" and method == "POST":
-            body = self._body()
             self._ok(gateway.fs_mkdir(str(body.get("path") or "")))
             return
 
@@ -459,8 +458,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def create_server(host: str, port: int, data_dir: str) -> tuple[SubHunterHTTPServer, Engine]:
     engine = Engine(data_dir)
-    engine.start()
     httpd = SubHunterHTTPServer((host, port), Handler, engine)
+    try:
+        engine.start()
+    except Exception:
+        httpd.server_close()
+        engine.stop()
+        raise
     return httpd, engine
 
 

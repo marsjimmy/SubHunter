@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any
 
+from . import gateway
 from .parser import is_junk_dir, media_kind
 
 IN_CLOSE_WRITE = 0x00000008
@@ -110,7 +111,7 @@ class FsWatcher:
             err = ctypes.get_errno()
             if err == 28 and not self._warned_limit:  # ENOSPC：inotify watch 数量达到上限
                 self._warned_limit = True
-                self.engine._log("warn", "watch", "inotify 监听数量达到系统上限，超出部分目录将依赖定时/轮询兜底扫描")
+                self.engine._log("warn", "watch", "监控目录数已达系统上限，其余目录将定时扫描")
             return False
         old = self._wd_to_path.get(wd)
         if old and old != directory:
@@ -120,8 +121,10 @@ class FsWatcher:
         return True
 
     def _add_tree(self, root: str) -> None:
+        if not gateway.can_access(root):
+            return
         visited: set[tuple[int, int]] = set()
-        for dirpath, dirnames, _files in os.walk(root, topdown=True, followlinks=True):
+        for dirpath, dirnames, _files in os.walk(root, topdown=True, followlinks=False):
             try:
                 st = os.stat(dirpath)
                 key = (st.st_dev, st.st_ino)
@@ -150,7 +153,7 @@ class FsWatcher:
         for d in dirs:
             if os.path.isdir(d):
                 self._add_tree(d)
-        self._available = self._fd >= 0
+        self._available = bool(self._path_to_wd)
         self._watched_dirs = len(self._path_to_wd)
 
     # ------------------------------------------------------------------
@@ -258,7 +261,7 @@ class FsWatcher:
                 cfg = self.engine.settings_snapshot()
             except Exception:
                 cfg = {}
-            dirs = [d for d in (cfg.get("media_dirs") or []) if isinstance(d, str) and os.path.isdir(d)]
+            dirs = [d for d in (cfg.get("media_dirs") or []) if isinstance(d, str) and gateway.can_access(d) and os.path.isdir(d)]
             if not cfg.get("watch_enabled", True) or not dirs:
                 self._close_fd()
                 self._available = False
@@ -269,7 +272,7 @@ class FsWatcher:
             self._setup(dirs)
             if not self._available:
                 try:
-                    self.engine._log("warn", "watch", "inotify 不可用，已退化为定时轮询增量扫描")
+                    self.engine._log("warn", "watch", "实时监控不可用，已改用轮询")
                 except Exception:
                     pass
             last_cfg_check = time.time()
@@ -293,14 +296,12 @@ class FsWatcher:
                         last_cfg_check = now
                         current_cfg = self.engine.settings_snapshot()
                         new_dirs = tuple(
-                            d for d in (current_cfg.get("media_dirs") or []) if isinstance(d, str) and os.path.isdir(d)
+                            d for d in (current_cfg.get("media_dirs") or []) if isinstance(d, str) and gateway.can_access(d) and os.path.isdir(d)
                         )
                         if new_dirs != current_dirs or not current_cfg.get("watch_enabled", True):
                             break
-                        if not current_cfg.get("watch_enabled", True):
-                            break
                     interval = max(5, int(current_cfg.get("poll_interval_seconds", 30)))
-                    safety = max(interval * 4, 600) if self._fd >= 0 else interval
+                    safety = max(interval * 4, 600) if self._available else interval
                     if now - self._last_safety_scan >= safety:
                         self._last_safety_scan = now
                         try:

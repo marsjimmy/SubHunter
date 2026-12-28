@@ -296,7 +296,7 @@ def _files_from_archive_with_tool(
 ) -> list[SubtitleFile]:
     tool = _find_extract_tool()
     if not tool:
-        raise SubtitleError("字幕是 RAR/7Z 压缩包，当前环境缺少解压工具（应用内置 7zz 缺失，且系统未安装 unrar / 7zip / p7zip-full）")
+        raise SubtitleError("缺少解压工具，无法打开 RAR 或 7Z 文件")
     suffix = os.path.splitext(filename)[1] or ".rar"
     if suffix.lower() not in (".zip", ".rar", ".7z", ".tar", ".gz"):
         suffix = ".rar"
@@ -332,7 +332,7 @@ def _files_from_archive_with_tool(
         out: list[SubtitleFile] = []
         for fp in files:
             rel = os.path.relpath(fp, outdir).replace("\\", "/")
-            if _skip_archive_path(rel):
+            if os.path.islink(fp) or not os.path.isfile(fp) or _skip_archive_path(rel):
                 continue
             is_arch_name = _has_archive_ext(rel)
             if not is_arch_name and not _is_subtitle_member(rel):
@@ -754,11 +754,11 @@ def choose_best_file(
             target = f"S{season:02d}E{episode:02d}" if season is not None else f"第 {episode} 集"
             if len(detected) >= 2:
                 raise SubtitleError(
-                    f"压缩包是整季合集，但未找到目标集数 {target} 对应的字幕"
-                    + (f"（包内包含：{avail}）" if avail else "")
+                    f"整季合集缺少 {target} 的字幕"
+                    + (f"（已有 {avail}）" if avail else "")
                 )
             raise SubtitleError(
-                f"压缩包内字幕与目标集数 {target} 不匹配" + (f"（包内包含：{avail}）" if avail else "")
+                f"压缩包内没有 {target} 的字幕" + (f"（已有 {avail}）" if avail else "")
             )
 
     # 语言匹配

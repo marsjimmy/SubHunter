@@ -229,7 +229,7 @@ class Subf2mProvider(Provider):
         if not resp.data:
             raise ProviderError("Subf2m 返回空文件", kind="download")
         if resp.data[:512].lstrip().lower().startswith((b"<html", b"<!doctype")):
-            raise ProviderError("Subf2m 返回了网页而不是字幕文件（可能被限流或要求验证）", kind="blocked")
+            raise ProviderError("未收到字幕文件，请稍后重试", kind="blocked")
         cd = resp.header("content-disposition")
         filename = ""
         if cd:
@@ -244,8 +244,8 @@ class Subf2mProvider(Provider):
         try:
             entries = self._search_entries("Inception")
             if not entries:
-                return {"ok": False, "message": "站点可访问，但搜索没有返回结果（站点结构可能已变化）"}
-            return {"ok": True, "message": f"连接正常，测试搜索返回 {len(entries)} 条影片结果"}
+                return {"ok": False, "message": "连接正常，未找到测试字幕"}
+            return {"ok": True, "message": f"连接正常，找到 {len(entries)} 部影片"}
         except ProviderError as exc:
             return {"ok": False, "message": exc.message}
         except Exception as exc:

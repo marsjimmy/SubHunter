@@ -180,7 +180,15 @@ def score_candidate(
     if media.is_tv:
         target_s = media.season if media.season is not None else 1
         target_e = media.episode
-        if cand.season is not None and cand.episode is not None:
+        if target_e is None:
+            # 手动搜索可以只填季数，不能把空集数当成数字格式化。
+            if media.season is not None and cand.season is not None and media.season != cand.season:
+                return reject("季数不符")
+            if cand.is_tv is False:
+                return reject("目标是剧集，候选是电影字幕")
+            if cand.season is not None and media.season == cand.season:
+                episode_score = 8.0
+        elif cand.season is not None and cand.episode is not None:
             if int(cand.season) != int(target_s) or int(cand.episode) != int(target_e):
                 return reject(f"季集不符（S{cand.season:02d}E{cand.episode:02d} ≠ S{target_s:02d}E{target_e:02d}）")
             episode_score = 30.0

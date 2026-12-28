@@ -29,7 +29,7 @@
       </nav>
       <div class="sidebar-foot">
         <div class="status-line"><span class="dot" id="svcDot"></span><span id="svcText">连接中…</span></div>
-        <div class="muted small" id="versionText">v1.0.5</div>
+        <div class="muted small" id="versionText">v1.0.6</div>
       </div>
     </aside>
     <div class="sidebar-mask" id="sidebarMask"></div>
@@ -39,11 +39,11 @@
         <button class="icon-btn menu-btn" id="menuBtn" aria-label="打开菜单">☰</button>
         <div class="topbar-title">
           <h1 id="pageTitle">总览</h1>
-          <p class="muted small" id="pageSubtitle">自动搜索 · 实时监控 · 增量下载</p>
+          <p class="muted small" id="pageSubtitle">查看扫描进度和下载记录</p>
         </div>
         <div class="topbar-actions">
           <button class="btn" id="btnScanInc" title="只处理新增或变化的媒体文件">增量扫描</button>
-          <button class="btn btn-primary" id="btnScanFull" title="重新搜索数据库中的全部媒体">全量扫描</button>
+          <button class="btn btn-primary" id="btnScanFull" title="重新搜索媒体目录，跳过已忽略的任务">全量扫描</button>
         </div>
       </header>
       <div id="globalNotify" class="global-notify" hidden></div>
@@ -51,10 +51,10 @@
     </main>
   </div>
 
-  <div id="toastWrap" class="toast-wrap"></div>
+  <div id="toastWrap" class="toast-wrap" role="status" aria-live="polite"></div>
   <div id="modalRoot" class="modal-root" hidden>
     <div class="modal-mask" data-close="1"></div>
-    <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <div class="modal-head">
         <h3 id="modalTitle">标题</h3>
         <button class="icon-btn" data-close="1" aria-label="关闭">✕</button>

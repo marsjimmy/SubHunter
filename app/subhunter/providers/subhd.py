@@ -89,11 +89,11 @@ class SubHDProvider(Provider):
                 resp = client.request("POST", "/api/wechat-gate/code", headers=self._wechat_headers(client, sid))
                 data = resp.json()
             except NetworkError as exc:
-                raise ProviderError(f"获取 SubHD 微信验证数字失败：{exc}", kind="network", retryable=True) from exc
+                raise ProviderError(f"获取验证码失败：{exc}", kind="network", retryable=True) from exc
             code = str(data.get("code") or "").strip() if isinstance(data, dict) else ""
             if resp.status >= 400 or not code:
                 msg = data.get("msg") if isinstance(data, dict) else ""
-                raise ProviderError(f"获取 SubHD 微信验证数字失败：{msg or f'HTTP {resp.status}'}", kind="blocked")
+                raise ProviderError(f"获取验证码失败：{msg or f'HTTP {resp.status}'}", kind="blocked")
             self._wechat_code = code
             self._wechat_expires = now + 295.0
             return code, 295
@@ -104,7 +104,7 @@ class SubHDProvider(Provider):
             resp = client.request("GET", "/api/wechat-gate/status", headers=self._wechat_headers(client))
             data = resp.json()
         except NetworkError as exc:
-            raise ProviderError(f"查询 SubHD 微信验证状态失败：{exc}", kind="network", retryable=True) from exc
+            raise ProviderError(f"查询验证状态失败：{exc}", kind="network", retryable=True) from exc
         verified = bool(isinstance(data, dict) and data.get("verified"))
         result: dict[str, Any] = {"ok": True, "verified": verified}
         with self._wechat_lock:
@@ -122,13 +122,13 @@ class SubHDProvider(Provider):
         if st.get("verified"):
             return {
                 "ok": True, "verified": True,
-                "message": "当前会话已完成 SubHD 微信验证，30 天内无需再次验证，可直接重试失败任务。",
+                "message": "微信验证已通过，可以重试下载。",
                 "qr_url": "/api/providers/subhd/wechat/qr",
             }
         code, ttl = self._request_wechat_code(client, force=True)
         return {
             "ok": True, "verified": False, "code": code, "expires_in": ttl,
-            "message": f"请在微信公众号「火星研究社」中发送数字 {code}",
+            "message": f"请向公众号「火星研究社」发送 {code}",
             "qr_url": "/api/providers/subhd/wechat/qr",
         }
 
@@ -137,9 +137,9 @@ class SubHDProvider(Provider):
         try:
             resp = client.request("GET", "/public/images/wechat-qr.jpg", headers={"Referer": client.base_url + "/"})
         except NetworkError as exc:
-            raise ProviderError(f"获取 SubHD 公众号二维码失败：{exc}", kind="network", retryable=True) from exc
+            raise ProviderError(f"获取二维码失败：{exc}", kind="network", retryable=True) from exc
         if resp.status >= 400 or not resp.data:
-            raise ProviderError(f"获取 SubHD 公众号二维码失败：HTTP {resp.status}", kind="network")
+            raise ProviderError(f"获取二维码失败：HTTP {resp.status}", kind="network")
         return resp.data, resp.header("content-type") or "image/jpeg"
 
     # ------------------------------------------------------------------
@@ -168,14 +168,10 @@ class SubHDProvider(Provider):
         return False
 
     def _cf_message(self, status: int = 403) -> str:
+        host = urllib.parse.urlsplit(self.cfg("base_url") or "https://subhd.tv").hostname or "SubHD"
         return (
-            f"SubHD 触发了 Cloudflare 防护（HTTP {status}）。请按顺序处理："
-            "① 在电脑浏览器打开与这里相同的站点地址（默认 https://subhd.tv，备用 https://subhd.cc 或 https://subhdtw.com），"
-            "完成 Cloudflare 人机验证并登录；"
-            "② 从浏览器开发者工具复制整段 Cookie（必须包含 cf_clearance）粘贴到 SubHD 的 Cookie；"
-            "③ 把同一浏览器的 User-Agent 填到 SubHD 的「User-Agent」字段（cf_clearance 绑定 IP 与 UA，必须完全一致，且浏览器与 NAS 使用同一出口 IP）；"
-            "④ 若仍被拦截，在「代理地址」填写可用的局域网 HTTP 代理（如 http://192.168.1.2:7890，不能填 127.0.0.1；代理节点尽量用国内/家庭宽带出口）；"
-            "⑤ 完成后保存并点「测试连接」，再点「重试失败」，不要短时间连续全量扫描。"
+            f"{host} 需要 Cloudflare 验证（HTTP {status}）。"
+            "请在浏览器完成验证，更新 Cookie（含 cf_clearance）和 User-Agent，并检查代理地址。"
         )
 
     def _search_page(self, keyword: str) -> str:
@@ -382,7 +378,7 @@ class SubHDProvider(Provider):
                 if fh.status >= 400 or not fh.data:
                     raise ProviderError(f"SubHD 字幕文件下载失败：HTTP {fh.status}", kind="download")
                 if fh.data[:512].lstrip().lower().startswith((b"<html", b"<!doctype")):
-                    raise ProviderError("SubHD 返回了网页而不是字幕文件（可能被限流或要求验证）", kind="blocked")
+                    raise ProviderError("未收到字幕文件，请检查登录和验证状态", kind="blocked")
                 # 文件名：SubHD 下载地址通常带扩展名；否则按候选信息推断
                 ext = file_url.split("?")[0].rsplit(".", 1)[-1].lower()
                 if ext not in ("srt", "ass", "ssa", "sup", "sub", "zip", "rar", "7z", "gz", "vtt", "idx"):
@@ -391,23 +387,17 @@ class SubHDProvider(Provider):
                 return DownloadResult(filename=f"{stem}.{ext}", data=fh.data, language=cand.language)
             # 失败原因归类
             msg = str(rj.get("msg") or "") if isinstance(rj, dict) else ""
-            if isinstance(rj, dict) and (rj.get("turnstileRequired") or "验证" in msg):
-                raise ProviderError(
-                    "SubHD 下载需要人机验证（Turnstile），自动下载被拦截：" + (msg or "请登录后在网页完成验证") +
-                    "。可尝试在「字幕库」中填写已登录的 Cookie，或直接到 SubHD 网页手动下载。",
-                    kind="blocked",
-                )
             if isinstance(rj, dict) and rj.get("wechatRequired"):
                 code, ttl = self._request_wechat_code(client, sid)
-                minutes = max(1, int(ttl // 60))
+                minutes = max(1, (ttl + 59) // 60)
                 raise ProviderError(
-                    "SubHD 需要微信公众号验证（仅扫码关注不够，需要把本程序生成的数字发到公众号）："
-                    f"请在微信关注公众号「火星研究社」，发送数字 {code}（{minutes} 分钟内有效）；"
-                    "发送成功后打开「字幕库 → SubHD → 微信验证」确认已解锁，再点击「全部重试」或单任务「重试」即可自动下载。",
+                    f"请在 {minutes} 分钟内向公众号「火星研究社」发送 {code}，验证后可单条或全部重试。",
                     kind="blocked",
                 )
             if isinstance(rj, dict) and rj.get("dailyLimitReached"):
-                raise ProviderError("SubHD 今日下载次数已达上限：" + msg, kind="blocked")
+                raise ProviderError("SubHD 今日下载次数已用完", kind="blocked")
+            if isinstance(rj, dict) and (rj.get("turnstileRequired") or "验证" in msg):
+                raise ProviderError("请在 SubHD 网页完成人机验证后重试", kind="blocked")
             raise ProviderError(f"SubHD 下载失败：{msg or ('HTTP %s' % result.status)}", kind="download")
         except NetworkError as exc:
             raise ProviderError(str(exc), kind="network", retryable=True) from exc
@@ -416,15 +406,17 @@ class SubHDProvider(Provider):
         try:
             text = self._search_page("流浪地球")
             cards = self._parse_cards(text)
-            message = f"连接正常，测试搜索返回 {len(cards)} 条字幕"
+            message = f"连接正常，找到 {len(cards)} 条字幕"
             self._ensure_login()
+            if self._login_state == "failed":
+                return {"ok": False, "message": self._login_error or "登录失败，请检查邮箱和密码"}
             if self._login_state == "ok":
-                message += "；账号登录成功"
+                message += "，已登录"
             elif self.cfg("cookie"):
-                message += "；已加载 Cookie"
+                message += "，已加载 Cookie"
             elif not self.cfg("email"):
-                message += "（未登录，匿名可搜索；下载可能受人机验证限制）"
-            return {"ok": bool(cards), "message": message if cards else "站点可访问，但未解析到搜索结果（站点结构可能已变化）"}
+                message += "，未登录"
+            return {"ok": bool(cards), "message": message if cards else "连接正常，未找到测试字幕"}
         except ProviderError as exc:
             return {"ok": False, "message": exc.message}
         except Exception as exc:
