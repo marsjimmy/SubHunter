@@ -755,6 +755,24 @@ class EngineIncrementalTests(EngineTestBase):
         self.assertNotIn(b"This is an English subtitle", content)
 
 
+class FnMediaEngineNotifyTests(EngineTestBase):
+    def test_download_notifies_fnos_media_refresh(self):
+        movie = os.path.join(self.lib, "movies", "FnLink.Movie.2024.1080p.WEB-DL.mkv")
+        touch(movie, 30 * 1024 * 1024)
+        eng = self.make_engine(fnos_enabled=True, fnos_username="admin", fnos_password="secret")
+        with mock.patch.object(eng.fnos_link, "notify") as notify:
+            eng.start()
+            res = eng.scan(full=False)
+            self.assertTrue(res["started"])
+            self.wait_idle(eng)
+        row = self.status_of(eng, os.path.basename(movie))
+        self.assertEqual(row["status"], "downloaded")
+        self.assertTrue(notify.called)
+        notified_path = notify.call_args[0][0]
+        self.assertEqual(os.path.dirname(notified_path), os.path.dirname(movie))
+        self.assertTrue(notified_path.endswith(".srt"))
+
+
 class EngineManualTests(EngineTestBase):
     def test_manual_search_and_download(self):
         touch(os.path.join(self.lib, "movies", "Inception.2010.1080p.BluRay.x264-REFiNED.mkv"), 30 * 1024 * 1024)
@@ -885,7 +903,7 @@ class ServerApiTests(EngineTestBase):
         code, data = self.call("GET", "/api/health")
         self.assertEqual(code, 200)
         self.assertEqual(data["app"], "SubHunter")
-        self.assertEqual(data["version"], "1.0.6")
+        self.assertEqual(data["version"], "1.0.7")
 
         # 静态页面
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=10) as resp:
@@ -1000,6 +1018,25 @@ class ServerApiTests(EngineTestBase):
         code, data = self.call("DELETE", f"/api/tasks/{tid}")
         self.assertEqual(code, 200)
         self.assertIsNone(self.status_of(self.engines[-1], "ApiMovie.2023.1080p.WEB-DL.mkv"))
+
+    def test_fnos_test_route_uses_draft_settings(self):
+        self.start_server()
+        eng = self.engines[0]
+        with mock.patch.object(eng.fnos_link, "test_connection", return_value={
+            "ok": True, "message": "连接成功，找到 1 个媒体库", "libraries": [{"guid": "g1", "name": "电影", "dirs": ["/vol1/1000/Strm/电影"]}],
+        }) as test_fn:
+            code, data = self.call("POST", "/api/fnos/test", {
+                "fnos_base_url": "127.0.0.1:8005/",
+                "fnos_username": "media-admin",
+                "fnos_password": "secret-pass",
+            })
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["result"]["ok"])
+        passed = test_fn.call_args[0][0]
+        self.assertEqual(passed["fnos_base_url"], "http://127.0.0.1:8005")
+        self.assertEqual(passed["fnos_username"], "media-admin")
+        self.assertEqual(passed["fnos_password"], "secret-pass")
 
     def test_retry_not_found_route(self):
         self.start_server()
@@ -1662,6 +1699,253 @@ class SubHDCloudflareHandlingTests(unittest.TestCase):
                 p.download(Candidate(provider="subhd", uid="subhd:abc", title="三体", language="zh-Hans", ref={"sid": "abc"}))
         self.assertEqual(ctx.exception.kind, "blocked")
         self.assertIn("cf_clearance", ctx.exception.message)
+
+
+class FnMediaConfigTests(unittest.TestCase):
+    def setUp(self):
+        from subhunter.db import Database
+        self.tmp = tempfile.mkdtemp(prefix="subhunter_fnos_cfg_")
+        self.db = Database(os.path.join(self.tmp, "subhunter.db"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_password_mask_preserve_and_clear(self):
+        from subhunter.config import MASK, load_settings, public_settings
+        save_settings(self.db, {
+            "fnos_enabled": True,
+            "fnos_username": "admin",
+            "fnos_password": "my-secret",
+            "fnos_base_url": "127.0.0.1:8005/",
+        })
+        pub = public_settings(self.db)
+        self.assertEqual(pub["fnos_password"], MASK)
+        self.assertEqual(pub["fnos_base_url"], "http://127.0.0.1:8005")
+        self.assertTrue(pub["fnos_enabled"])
+        # 空密码 / 掩码不会覆盖已保存密码
+        save_settings(self.db, {"fnos_password": "", "fnos_username": "admin2"})
+        self.assertEqual(load_settings(self.db)["fnos_password"], "my-secret")
+        save_settings(self.db, {"fnos_password": MASK})
+        self.assertEqual(load_settings(self.db)["fnos_password"], "my-secret")
+        save_settings(self.db, {"fnos_password": "new-secret"})
+        self.assertEqual(load_settings(self.db)["fnos_password"], "new-secret")
+        save_settings(self.db, {"_clear": ["fnos_password"]})
+        self.assertEqual(load_settings(self.db)["fnos_password"], "")
+
+    def test_defaults_and_bounds(self):
+        from subhunter.config import DEFAULT_SETTINGS, load_settings
+        cfg = load_settings(self.db)
+        for key in ("fnos_enabled", "fnos_base_url", "fnos_username", "fnos_password", "fnos_secret", "fnos_api_key", "fnos_refresh_debounce_seconds"):
+            self.assertIn(key, cfg)
+            self.assertEqual(cfg[key], DEFAULT_SETTINGS[key])
+        save_settings(self.db, {"fnos_refresh_debounce_seconds": 99999, "fnos_secret": "", "fnos_api_key": ""})
+        cfg = load_settings(self.db)
+        self.assertEqual(cfg["fnos_refresh_debounce_seconds"], 600)
+        self.assertEqual(cfg["fnos_secret"], DEFAULT_SETTINGS["fnos_secret"])
+        self.assertEqual(cfg["fnos_api_key"], DEFAULT_SETTINGS["fnos_api_key"])
+
+
+class FnMediaSignatureTests(unittest.TestCase):
+    def test_get_authx_canonical_query(self):
+        import hashlib
+        from subhunter.fnos_media import _canonical_query, build_authx
+        params = {"b": "a b", "a": "1"}
+        self.assertEqual(_canonical_query(params), "a=1&b=a%20b")
+        header = build_authx(
+            "GET", "/v/api/v1/mdb/list", params=params,
+            secret="S", api_key="K", nonce="123456", timestamp="1700000000000",
+        )
+        expected_o = hashlib.md5("a=1&b=a b".encode("utf-8")).hexdigest()
+        expected_sign = hashlib.md5(f"S_/v/api/v1/mdb/list_123456_1700000000000_{expected_o}_K".encode("utf-8")).hexdigest()
+        self.assertEqual(header, f"nonce=123456&timestamp=1700000000000&sign={expected_sign}")
+
+    def test_post_authx_hashes_exact_body_text(self):
+        import hashlib
+        from subhunter.fnos_media import build_authx
+        body_text = '{"dir_list":["/vol1/1000/Strm/电影"]}'
+        header = build_authx(
+            "POST", "/v/api/v1/mdb/scan/g1", body_text=body_text,
+            secret="S", api_key="K", nonce="1", timestamp="2",
+        )
+        o = hashlib.md5(body_text.encode("utf-8")).hexdigest()
+        sign = hashlib.md5(f"S_/v/api/v1/mdb/scan/g1_1_2_{o}_K".encode("utf-8")).hexdigest()
+        self.assertIn(f"sign={sign}", header)
+
+    def test_library_dir_matching(self):
+        from subhunter.fnos_media import directory_in_library, library_dirs
+        self.assertEqual(library_dirs({"dir_list": ["/vol1/1000/Strm/", {"path": "/vol2/media"}]}), ["/vol1/1000/Strm", "/vol2/media"])
+        lib = {"dir_list": ["/vol1/1000/Strm"]}
+        self.assertTrue(directory_in_library("/vol1/1000/Strm", lib))
+        self.assertTrue(directory_in_library("/vol1/1000/Strm/电影/2024", lib))
+        self.assertFalse(directory_in_library("/vol1/1000/Strm2/电影", lib))
+        self.assertFalse(directory_in_library("/vol1/1000/其他", lib))
+
+
+class FnMediaLinkerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="subhunter_fnos_link_")
+        self.root = os.path.join(self.tmp, "Strm")
+        self.movie_dir = os.path.join(self.root, "电影")
+        self.tv_dir = os.path.join(self.root, "电视剧", "Show")
+        os.makedirs(self.movie_dir)
+        os.makedirs(self.tv_dir)
+        self.logs = []
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_linker(self, cfg, fake):
+        from subhunter.fnos_media import FnMediaLinker
+        return FnMediaLinker(
+            lambda: cfg,
+            lambda level, message, detail="": self.logs.append((level, message)),
+            client_factory=fake,
+        )
+
+    def test_connection_reports_libraries_and_missing_credentials(self):
+        from subhunter.fnos_media import FnMediaError, FnMediaLinker
+        bad = FnMediaLinker(lambda: {}, lambda *a: None)
+        res = bad.test_connection({"fnos_username": "", "fnos_password": ""})
+        self.assertFalse(res["ok"])
+        self.assertIn("账号", res["message"])
+
+        class FakeClient:
+            def __init__(self, cfg):
+                self.token = ""
+            def login(self):
+                self.token = "tok"
+            def list_libraries(self):
+                return [{"guid": "g1", "name": "电影库", "dir_list": ["/vol1/1000/Strm/电影"]}]
+        res = FnMediaLinker(lambda: {}, lambda *a: None, client_factory=FakeClient).test_connection({
+            "fnos_username": "u", "fnos_password": "p",
+        })
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["libraries"][0]["name"], "电影库")
+        self.assertIn("电影库", res["message"])
+
+        class FailClient(FakeClient):
+            def login(self):
+                raise FnMediaError("无法连接飞牛影视服务")
+        res = FnMediaLinker(lambda: {}, lambda *a: None, client_factory=FailClient).test_connection({
+            "fnos_username": "u", "fnos_password": "p",
+        })
+        self.assertFalse(res["ok"])
+        self.assertIn("无法连接", res["message"])
+
+    def test_notify_groups_dirs_by_library_and_debounces(self):
+        libs = [
+            {"guid": "g-movie", "name": "电影库", "dir_list": [self.movie_dir]},
+            {"guid": "g-tv", "name": "剧集库", "dir_list": [self.root]},
+        ]
+        calls = []
+
+        class FakeClient:
+            def __init__(self, cfg):
+                pass
+            def login(self):
+                pass
+            def list_libraries(self):
+                return libs
+            def scan_library(self, guid, dirs):
+                calls.append((guid, list(dirs)))
+                return {"already_running": False}
+
+        cfg = {
+            "fnos_enabled": True, "fnos_username": "u", "fnos_password": "p",
+            "fnos_refresh_debounce_seconds": 30,
+        }
+        linker = self._make_linker(cfg, FakeClient)
+        linker.notify(os.path.join(self.movie_dir, "A.mkv"))
+        linker.notify(os.path.join(self.tv_dir, "B.mkv"))
+        linker.flush_now()
+        grouped = {guid: sorted(dirs) for guid, dirs in calls}
+        # 电影目录同时位于“剧集库”根目录之下，因此会按各自命中的媒体库分别刷新
+        self.assertEqual(grouped["g-movie"], [self.movie_dir])
+        self.assertEqual(grouped["g-tv"], sorted([self.movie_dir, self.tv_dir]))
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(any("已通知飞牛影视刷新" in msg for _, msg in self.logs))
+
+    def test_notify_skips_when_disabled_or_unmatched(self):
+        calls = []
+        movie_dir = self.movie_dir
+
+        class FakeClient:
+            def __init__(self, cfg):
+                pass
+            def login(self):
+                pass
+            def list_libraries(self):
+                return [{"guid": "g1", "name": "电影库", "dir_list": [movie_dir]}]
+            def scan_library(self, guid, dirs):
+                calls.append((guid, dirs))
+                return {"already_running": False}
+
+        cfg = {"fnos_enabled": False, "fnos_username": "u", "fnos_password": "p", "fnos_refresh_debounce_seconds": 0}
+        linker = self._make_linker(cfg, FakeClient)
+        linker.notify(os.path.join(self.movie_dir, "A.mkv"))
+        linker.flush_now()
+        self.assertEqual(calls, [])
+
+        cfg["fnos_enabled"] = True
+        linker.notify(os.path.join(self.tv_dir, "B.mkv"))
+        linker.flush_now()
+        self.assertEqual(calls, [])
+        self.assertTrue(any("未找到覆盖目录" in msg for _, msg in self.logs))
+
+    def test_scan_library_treats_running_task_as_ok(self):
+        from subhunter.fnos_media import FnMediaClient, FnMediaError
+        client = FnMediaClient({"fnos_username": "u", "fnos_password": "p"})
+        client.token = "tok"
+        with mock.patch.object(client, "_raw_request", side_effect=FnMediaError("任务已存在", code=-14)):
+            res = client.scan_library("g1", [self.movie_dir])
+        self.assertTrue(res["already_running"])
+
+    def test_dir_scan_business_error_falls_back_to_full_library_scan(self):
+        from subhunter.fnos_media import FnMediaError
+        calls = []
+        movie_dir = self.movie_dir
+
+        class FakeClient:
+            def __init__(self, cfg):
+                pass
+            def login(self):
+                pass
+            def list_libraries(self):
+                return [{"guid": "g1", "name": "电影库", "dir_list": [movie_dir]}]
+            def scan_library(self, guid, dirs):
+                calls.append((guid, dirs))
+                if dirs:
+                    raise FnMediaError("目录参数无效", code=-3)
+                return {"already_running": False}
+
+        cfg = {"fnos_enabled": True, "fnos_username": "u", "fnos_password": "p", "fnos_refresh_debounce_seconds": 0}
+        linker = self._make_linker(cfg, FakeClient)
+        linker.notify(os.path.join(movie_dir, "A.mkv"))
+        linker.flush_now()
+        self.assertEqual(calls[0], ("g1", [movie_dir]))
+        self.assertEqual(calls[1], ("g1", None))
+        self.assertTrue(any("整个媒体库" in msg for _, msg in self.logs))
+
+    def test_login_retry_on_auth_expired(self):
+        from subhunter.fnos_media import FnMediaClient
+        client = FnMediaClient({"fnos_username": "u", "fnos_password": "p", "fnos_base_url": "http://127.0.0.1:8005"})
+        responses = [{"code": 0, "data": {"token": "t1"}}, {"code": -2, "msg": "auth"}, {"code": 0, "data": {"token": "t2"}}, {"code": 0, "data": {"list": []}}]
+
+        class FakeResp:
+            def __init__(self, parsed):
+                self.parsed = parsed
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return json.dumps(self.parsed).encode("utf-8")
+
+        with mock.patch.object(client._opener, "open", side_effect=[FakeResp(x) for x in responses]):
+            client.login()
+            libs = client.list_libraries()
+        self.assertEqual(libs, [])
+        self.assertEqual(client.token, "t2")
 
 
 def config_mask():

@@ -8,7 +8,6 @@
 #   RUNTIME_SRC=/path/to/runtime   指定对应架构的 Python 3.12 运行时目录（含 bin/python3.12 与 lib/）
 #                                  默认：x86 用 fnos/runtime；arm 优先 fnos/runtime-arm64、fnos/runtime-arm
 #   SEVENZIP_BIN=/path/to/7zz           指定对应架构的静态 7zzs（默认：x86 用 tools/7zz；arm 优先 tools/7zz-arm64）
-#   STRIP=/path/to/strip                指定对应架构的 strip（默认：x86 用 strip；arm 优先 aarch64-linux-gnu-strip、llvm-strip）
 #
 # 示例：
 #   # x86_64
@@ -219,29 +218,9 @@ rm -rf \
 if command -v readelf >/dev/null 2>&1 && ! readelf -d "$RUNTIME_STAGE/bin/python3.12" 2>/dev/null | grep -q 'NEEDED.*libpython'; then
     rm -f "$RUNTIME_STAGE"/lib/libpython3.12.so* "$RUNTIME_STAGE"/lib/libpython3.so*
 fi
-# 去掉目标架构 Python 二进制中的符号表（交叉构建时需对应架构的 strip）
-STRIP_TOOL="${STRIP:-}"
-if [ -z "$STRIP_TOOL" ]; then
-    if [ "$PLATFORM" = "arm" ]; then
-        for candidate in aarch64-linux-gnu-strip llvm-strip; do
-            if command -v "$candidate" >/dev/null 2>&1; then
-                STRIP_TOOL="$candidate"
-                break
-            fi
-        done
-    else
-        STRIP_TOOL="$(command -v strip 2>/dev/null || true)"
-    fi
-fi
-if [ -n "$STRIP_TOOL" ] && command -v "$STRIP_TOOL" >/dev/null 2>&1; then
-    "$STRIP_TOOL" --strip-unneeded "$RUNTIME_STAGE/bin/python3.12" 2>/dev/null || true
-    for so in "$RUNTIME_STAGE"/lib/python3.12/lib-dynload/*.so; do
-        [ -f "$so" ] || continue
-        "$STRIP_TOOL" --strip-unneeded "$so" 2>/dev/null || true
-    done
-else
-    echo "提示：未找到适用于 ${ARCH_LABEL} 的 strip，跳过二进制符号精简。" >&2
-fi
+# 注意：不要对内置 Python 主程序执行 strip --strip-unneeded。
+# 部分 x86_64 Python 3.12 构建的 .dynstr 段布局特殊，strip 后会破坏符号版本信息，
+# 导致启动时报「no version information available / undefined symbol」，因此保持原样。
 
 # 4. 打包（无开发者签名，使用 --nosign）
 cd "${ROOT}/fnos/build"

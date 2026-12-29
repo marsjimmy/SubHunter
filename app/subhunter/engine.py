@@ -24,6 +24,7 @@ from .config import (
     VALID_LANGS,
 )
 from .db import Database
+from .fnos_media import FnMediaLinker
 from .matcher import Candidate, media_from_query, rank_candidates
 from .metadata import DEFAULT_TMDB_API_BASE, MetadataError, tmdb_lookup_aliases
 from .parser import (
@@ -228,6 +229,10 @@ class Engine:
         self._alias_cache: dict[str, dict[str, Any]] = {}
         self._alias_lock = threading.RLock()
         self._tmdb_last_warn = 0.0
+        self.fnos_link = FnMediaLinker(
+            self.settings_snapshot,
+            lambda level, message, detail="": self._log(level, "fnos", message, detail),
+        )
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -275,6 +280,10 @@ class Engine:
             except Exception:
                 pass
         try:
+            self.fnos_link.stop()
+        except Exception:
+            pass
+        try:
             self._queue.put(-1)
             for _ in range(8):
                 try:
@@ -289,6 +298,13 @@ class Engine:
     # ------------------------------------------------------------------
     # 日志与设置
     # ------------------------------------------------------------------
+    def _notify_fnos(self, subtitle_path: str) -> None:
+        """字幕写入成功后，通知飞牛影视刷新所在媒体库目录；失败不影响下载。"""
+        try:
+            self.fnos_link.notify(subtitle_path)
+        except Exception as exc:
+            self._log("warn", "fnos", f"飞牛影视联动通知失败：{exc}")
+
     def _log(self, level: str, category: str, message: str, detail: str = "") -> None:
         self.db.add_event(level, category, message, detail)
         with self._log_lock:
@@ -1113,6 +1129,7 @@ class Engine:
                     f"发布名：{cand.release_name or cand.title}\n来源页面：{cand.page_url}\n媒体路径：{path}",
                 )
                 written = True
+                self._notify_fnos(out_path)
                 break
             except ProviderError as exc:
                 self.db.bump_usage(cand.provider, "failed")
@@ -1354,6 +1371,7 @@ class Engine:
             f"手动下载字幕：{info.title} → {os.path.basename(out_path)}（{lang_label(language)} · {provider.name} · 评分 {cand.score}）",
             f"发布名：{cand.release_name or cand.title}\n来源页面：{cand.page_url}",
         )
+        self._notify_fnos(out_path)
         return {
             "ok": True, "file_path": out_path, "language": language, "language_label": lang_label(language),
             "fmt": fmt, "provider": cand.provider, "provider_name": provider.name, "score": cand.score,

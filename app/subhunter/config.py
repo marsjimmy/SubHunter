@@ -38,6 +38,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "tmdb_api_key": "",
     "tmdb_api_base": "https://api.themoviedb.org/3",
     "log_retention": 3000,
+    # 飞牛影视联动：下载字幕后通知飞牛影视刷新对应媒体库目录
+    "fnos_enabled": False,
+    "fnos_base_url": "http://127.0.0.1:8005",
+    "fnos_username": "",
+    "fnos_password": "",
+    "fnos_secret": "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh",
+    "fnos_api_key": "16CCEB3D-AB42-077D-36A1-F355324E4237",
+    "fnos_refresh_debounce_seconds": 15,
 }
 
 # 每个字幕库的元数据与表单字段定义
@@ -212,7 +220,7 @@ def sanitize_settings(raw: dict[str, Any], base: dict[str, Any] | None = None) -
                     if p not in dirs and p != "/":
                         dirs.append(p)
         cfg["media_dirs"] = dirs[:50]
-    for key in ("watch_enabled", "scan_enabled", "scan_on_start", "prefer_bilingual", "overwrite_existing", "convert_utf8"):
+    for key in ("watch_enabled", "scan_enabled", "scan_on_start", "prefer_bilingual", "overwrite_existing", "convert_utf8", "fnos_enabled"):
         if key in raw:
             cfg[key] = _as_bool(raw[key], bool(cfg.get(key)))
     for key, lo, hi in (
@@ -225,6 +233,7 @@ def sanitize_settings(raw: dict[str, Any], base: dict[str, Any] | None = None) -
         ("poll_interval_seconds", 5, 3600),
         ("request_timeout", 5, 120),
         ("log_retention", 200, 100000),
+        ("fnos_refresh_debounce_seconds", 0, 600),
     ):
         if key in raw:
             cfg[key] = _as_int(raw[key], int(cfg.get(key)), lo, hi)
@@ -268,6 +277,23 @@ def sanitize_settings(raw: dict[str, Any], base: dict[str, Any] | None = None) -
         if base and not base.startswith(("http://", "https://")):
             base = "https://" + base
         cfg["tmdb_api_base"] = base[:300] or "https://api.themoviedb.org/3"
+    if isinstance(raw.get("fnos_base_url"), str):
+        base = raw["fnos_base_url"].strip().rstrip("/")
+        if base and not base.startswith(("http://", "https://")):
+            base = "http://" + base
+        cfg["fnos_base_url"] = (base or "http://127.0.0.1:8005")[:300]
+    if isinstance(raw.get("fnos_username"), str):
+        cfg["fnos_username"] = raw["fnos_username"].strip()[:200]
+    if isinstance(raw.get("fnos_password"), str):
+        cfg["fnos_password"] = raw["fnos_password"][:400]
+    for key in ("fnos_secret", "fnos_api_key"):
+        if isinstance(raw.get(key), str):
+            val = raw[key].strip()[:300]
+            if key == "fnos_secret" and not val:
+                val = DEFAULT_SETTINGS["fnos_secret"]
+            if key == "fnos_api_key" and not val:
+                val = DEFAULT_SETTINGS["fnos_api_key"]
+            cfg[key] = val
     return cfg
 
 
@@ -285,6 +311,10 @@ def save_settings(db: Database, patch: dict[str, Any]) -> dict[str, Any]:
         merged["tmdb_api_key"] = ""
     elif str(patch.get("tmdb_api_key") or "").strip() in ("", MASK):
         merged["tmdb_api_key"] = current["tmdb_api_key"]
+    if isinstance(patch.get("_clear"), list) and "fnos_password" in patch["_clear"]:
+        merged["fnos_password"] = ""
+    elif str(patch.get("fnos_password") or "").strip() in ("", MASK):
+        merged["fnos_password"] = current["fnos_password"]
     if merged.get("naming") == "custom" and ("naming" in patch or "naming_template" in patch):
         template = str(merged.get("naming_template") or "").strip()
         if "{ext}" not in template:
@@ -382,6 +412,8 @@ def public_settings(db: Database) -> dict[str, Any]:
     cfg = load_settings(db)
     if cfg["tmdb_api_key"]:
         cfg["tmdb_api_key"] = MASK
+    if cfg.get("fnos_password"):
+        cfg["fnos_password"] = MASK
     return cfg
 
 

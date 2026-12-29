@@ -267,7 +267,7 @@
     const st = state.stats;
     if (!st) return;
     const v = $("#versionText");
-    if (v) v.textContent = `v${st.version || "1.0.6"}`;
+    if (v) v.textContent = `v${st.version || "1.0.7"}`;
     const badge = $("#navPendingBadge");
     const pending = (st.counts && st.counts.pending) || 0;
     if (pending > 0) {
@@ -1246,7 +1246,7 @@
     try {
       const data = await api("GET", "/api/settings");
       state.settingsMeta = data;
-      state.settingsDraft = { ...data.settings, tmdb_api_key: "" };
+      state.settingsDraft = { ...data.settings, tmdb_api_key: "", fnos_password: "" };
       const paths = (state.settingsDraft.media_dirs || []).slice();
       if (state.settingsDraft.manual_dir) paths.push(state.settingsDraft.manual_dir);
       await refreshDirChecks(paths);
@@ -1398,6 +1398,38 @@
         </fieldset>
 
         <fieldset class="block">
+          <legend>飞牛影视联动</legend>
+          <div class="set-rows">
+            ${switchItem("fnos_enabled", "自动补字幕并通知飞牛影视刷新", "字幕后写入媒体同目录（飞牛影视可识别的外挂字幕），并调用飞牛影视接口刷新对应媒体库目录。")}
+            <div class="set-item">
+              <div class="si-text"><div class="si-title">飞牛影视服务地址</div><div class="si-desc">本机默认 http://127.0.0.1:8005，一般无需修改。</div></div>
+              <div class="si-ctrl wide"><input type="text" data-setting="fnos_base_url" value="${esc(d.fnos_base_url || "")}" placeholder="http://127.0.0.1:8005"></div>
+            </div>
+            <div class="set-item">
+              <div class="si-text"><div class="si-title">影视管理员账号</div><div class="si-desc">飞牛影视自己的管理员用户名（不是 NAS 登录账号）。</div></div>
+              <div class="si-ctrl wide"><input type="text" data-setting="fnos_username" value="${esc(d.fnos_username || "")}" placeholder="飞牛影视管理员用户名" autocomplete="off"></div>
+            </div>
+            <div class="set-item">
+              <div class="si-text"><div class="si-title">影视管理员密码</div><div class="si-desc">仅保存在本机数据库，用于登录飞牛影视触发刷新。</div></div>
+              <div class="si-ctrl wide"><input type="password" data-setting="fnos_password" value="${esc(d.fnos_password || "")}" placeholder="${meta.settings.fnos_password ? "已设置，留空保留原值" : "飞牛影视管理员密码"}" autocomplete="new-password"></div>
+            </div>
+            ${numItem("fnos_refresh_debounce_seconds", "刷新合并等待（秒）", "连续下载多集字幕时合并为一次刷新，设为 0 立即刷新。", 0, 600)}
+            <div class="set-item">
+              <div class="si-text"><div class="si-title">签名参数（高级）</div><div class="si-desc">默认值对应常见影视版本；若提示签名失败，可从飞牛影视前端脚本中更新。</div></div>
+            </div>
+            <div class="tmdb-settings">
+              <input type="text" aria-label="飞牛影视签名 secret" data-setting="fnos_secret" value="${esc(d.fnos_secret || "")}" placeholder="secret_string">
+              <input type="text" aria-label="飞牛影视签名 api_key" data-setting="fnos_api_key" value="${esc(d.fnos_api_key || "")}" placeholder="api_key">
+            </div>
+            <div class="set-item">
+              <div class="si-text"><div class="si-desc">可直接测试当前填写的账号，无需先保存；会列出飞牛影视中的媒体库及目录。</div></div>
+              <div class="si-ctrl" style="width:auto"><button class="btn btn-sm" type="button" data-action="settings-fnos-test">测试连接</button></div>
+            </div>
+            <div id="fnosTestResult" class="muted small" style="white-space:pre-wrap"></div>
+          </div>
+        </fieldset>
+
+        <fieldset class="block">
           <legend>手动下载目录与其他</legend>
           <div class="set-rows">
             <div class="set-item">
@@ -1437,6 +1469,32 @@
     d.languages = $$("[data-lang-check]:checked").map((el) => el.value);
   }
 
+  async function testFnosConnection() {
+    readSettingsInputs();
+    const d = state.settingsDraft || {};
+    const box = $("#fnosTestResult");
+    const btn = $('[data-action="settings-fnos-test"]');
+    if (box) { box.textContent = "正在测试连接…"; box.style.color = ""; }
+    if (btn) btn.disabled = true;
+    try {
+      const payload = {};
+      ["fnos_base_url", "fnos_username", "fnos_password", "fnos_secret", "fnos_api_key"].forEach((k) => { payload[k] = d[k] ?? ""; });
+      const data = await api("POST", "/api/fnos/test", payload);
+      const res = data.result || {};
+      let text = res.message || (res.ok ? "连接成功" : "连接失败");
+      if (res.ok && Array.isArray(res.libraries) && res.libraries.length) {
+        text += "\n" + res.libraries.map((lib) => `${lib.name}：${(lib.dirs || []).join("、") || "无目录"}`).join("\n");
+      }
+      if (box) { box.textContent = text; box.style.color = res.ok ? "var(--green, #16a34a)" : "var(--red, #dc2626)"; }
+      toast(res.message || (res.ok ? "连接成功" : "连接失败"), res.ok ? "ok" : "warn");
+    } catch (err) {
+      if (box) { box.textContent = err.message; box.style.color = "var(--red, #dc2626)"; }
+      toast(err.message, "err");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function saveSettings() {
     readSettingsInputs();
     const d = deepCopy(state.settingsDraft);
@@ -1450,7 +1508,7 @@
     if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
     try {
       const data = await api("PUT", "/api/settings", d);
-      state.settingsDraft = { ...data.settings, tmdb_api_key: "" };
+      state.settingsDraft = { ...data.settings, tmdb_api_key: "", fnos_password: "" };
       state.settingsMeta.settings = data.settings;
       state.manual.languages = data.settings.languages.slice();
       state.dirChecks = {};
@@ -1714,6 +1772,7 @@
           renderView();
           break;
         case "settings-save": saveSettings(); break;
+        case "settings-fnos-test": testFnosConnection(); break;
         case "settings-reset":
           state.dirChecks = {};
           await loadSettingsData();
