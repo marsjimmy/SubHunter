@@ -23,3 +23,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload v1.0.6 SubHunter-1.0.6-fnos-arm64.fpk --clobber --repo "${{ github.repository }}"
+      - name: Update release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## SubHunter 1.0.6（飞牛 fnOS 原生 fpk）
+
+          - 修复手动下载覆盖同名字幕的问题
+          - 修复普通重试重复下载、中断任务未恢复的问题
+          - 改进飞牛目录授权检查，隐藏 TMDB 密钥，精简界面提示
+          - 加强安装/升级/卸载脚本的数据目录校验与进程身份检查，避免误清理数据或误停其他进程
+
+          安装包（按 NAS CPU 架构选择）：
+          - `SubHunter-1.0.6-fnos-x86_64.fpk`（x86_64，飞牛 fnOS，内置 Python 3.12 运行时）
+          - `SubHunter-1.0.6-fnos-arm64.fpk`（ARM64 / aarch64，飞牛 fnOS，内置 Python 3.12 运行时）
+
+          源码已同步更新至 v1.0.6；详细说明见仓库 README 与 CHANGELOG。
+          EOF
+          gh release edit v1.0.6 --notes-file release-notes.md --repo "${{ github.repository }}"
