@@ -1,0 +1,27 @@
+name: Apply SubHunter 1.0.8 patch
+
+on:
+  push:
+    paths:
+      - .github/workflows/apply-subhunter-108.yml
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply patch
+        run: |
+          set -e
+          curl -fsSL "https://aka.doubaocdn.com/s/ziMarF0ReT" -o /tmp/subhunter-108.patch
+          git apply --check /tmp/subhunter-108.patch
+          git apply /tmp/subhunter-108.patch
+          git rm .github/workflows/apply-subhunter-108.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Apply reviewed changes: improve subtitle matching, fnOS media integration and bump to 1.0.8"
+          git push origin HEAD:main
