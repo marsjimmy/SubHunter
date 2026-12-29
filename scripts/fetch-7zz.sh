@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 下载官方 7-Zip Linux 静态版 7zz（支持 x64 / arm64）
+# 下载官方 7-Zip Linux 静态版 7zzs（支持 x64 / arm64，不依赖系统 libstdc++ / libgcc_s）
 #
 # 用法：bash scripts/fetch-7zz.sh [--arch x64|arm64] [--force] [--output /path/to/7zz]
 #   不指定 --arch 时自动识别当前主机架构；
@@ -95,39 +95,60 @@ can_run_arch() {
     esac
 }
 
+# 判断是否为静态链接 ELF（没有 NEEDED 动态库依赖）
+is_static_elf() {
+    local path="$1"
+    if [ ! -f "$path" ]; then
+        return 1
+    fi
+    if command -v readelf >/dev/null 2>&1; then
+        ! readelf -d "$path" 2>/dev/null | grep -q 'NEEDED'
+    else
+        return 0
+    fi
+}
+
 if [ -f "$OUTPUT" ] && [ "$FORCE" != "1" ]; then
     existing_machine="$(elf_machine_hex "$OUTPUT" || true)"
-    if [ "$existing_machine" = "$EXPECTED_MACHINE" ]; then
-        echo "已存在（${ARCH}）：${OUTPUT}（如需重新下载请加 --force）"
+    if [ "$existing_machine" = "$EXPECTED_MACHINE" ] && is_static_elf "$OUTPUT"; then
+        echo "已存在静态版（${ARCH}）：${OUTPUT}（如需重新下载请加 --force）"
         if can_run_arch && [ -x "$OUTPUT" ]; then
             "$OUTPUT" 2>&1 | head -n 1 || true
         fi
         exit 0
     fi
-    echo "已有文件不是 ${ARCH} 架构（现有 ELF machine=${existing_machine:-非 ELF}），将重新下载 ${ARCH} 版本..."
+    if [ "$existing_machine" = "$EXPECTED_MACHINE" ]; then
+        echo "已有 ${ARCH} 文件不是静态链接版，将重新下载官方静态版 7zzs..."
+    else
+        echo "已有文件不是 ${ARCH} 架构（现有 ELF machine=${existing_machine:-非 ELF}），将重新下载 ${ARCH} 版本..."
+    fi
 fi
 
 URL="${SEVENZIP_URL:-https://www.7-zip.org/a/7z2600-linux-${ARCH}.tar.xz}"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-echo "下载 7zz（${ARCH}）：${URL}"
+echo "下载 7zzs 静态版（${ARCH}）：${URL}"
 if command -v curl >/dev/null 2>&1; then
     curl -fL --retry 2 --connect-timeout 15 "$URL" -o "$TMP/7z.tar.xz"
 else
     wget -O "$TMP/7z.tar.xz" "$URL"
 fi
-tar -xJf "$TMP/7z.tar.xz" -C "$TMP" 7zz
-actual_machine="$(elf_machine_hex "$TMP/7zz" || true)"
+tar -xJf "$TMP/7z.tar.xz" -C "$TMP" 7zzs
+actual_machine="$(elf_machine_hex "$TMP/7zzs" || true)"
 if [ "$actual_machine" != "$EXPECTED_MACHINE" ]; then
-    echo "错误：下载的 7zz 架构不符合预期（${actual_machine:-非 ELF}，期望 ${EXPECTED_MACHINE}，目标 ${ARCH}）。" >&2
+    echo "错误：下载的 7zzs 架构不符合预期（${actual_machine:-非 ELF}，期望 ${EXPECTED_MACHINE}，目标 ${ARCH}）。" >&2
+    exit 1
+fi
+if ! is_static_elf "$TMP/7zzs"; then
+    echo "错误：下载的 7zzs 不是静态链接版本（仍依赖动态运行库），已终止。" >&2
     exit 1
 fi
 install -d "$(dirname "$OUTPUT")"
-install -m 0755 "$TMP/7zz" "$OUTPUT"
-echo "已安装（${ARCH}）：${OUTPUT}"
+install -m 0755 "$TMP/7zzs" "$OUTPUT"
+echo "已安装静态版 7zzs（${ARCH}）：${OUTPUT}"
 if can_run_arch; then
     "$OUTPUT" 2>&1 | head -n 1 || true
 else
-    echo "当前主机为 $(uname -m)，已跳过运行 ${ARCH} 版 7zz（交叉构建可直接使用）。"
+    echo "当前主机为 $(uname -m)，已跳过运行 ${ARCH} 版 7zzs（交叉构建可直接使用）。"
 fi

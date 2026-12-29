@@ -105,7 +105,7 @@ sudo setfacl -R -d -m u:subhunter:rwx /vol1/1000/Strm   # 新创建的文件/目
 - 支持嵌套压缩包：例如整季合集 zip 中每集一个 `Show.S01E01.zip`/`.rar`/`.7z`，会逐层解压到最多 3 层。
 - 支持多种合集内命名与目录结构：`Show.S01E02.zh.srt`、`Season 1/02.zh.srt`、`Show - Episode 2.srt`、`第2集.ass`、`Show.S01E02/简体/Show.srt`、`Show.S01E02/繁体/Show.srt`、`Show.S01E02/English/Show.srt` 等。
 - 如果压缩包确实是整季合集但不包含当前剧集（例如缺少 S01E02），任务会失败并提示「压缩包是整季合集，但未找到目标集数 S01E02（包内包含：S01E01、S01E03…）」，不会拿错集字幕充数；可到手动搜索换一个候选，或补齐缺失集后点重试。
-- 解压 RAR / 7Z 使用应用内置的静态 7zz（`tools/7zz`），不依赖飞牛 NAS 系统是否安装 7zip / unrar。
+- 解压 RAR / 7Z 使用应用内置的官方静态版 7zzs（打包为 `tools/7zz`，不依赖系统 `libstdc++` / `libgcc_s`），不依赖飞牛 NAS 系统是否安装 7zip / unrar。
 
 **增量扫描 vs 全量扫描**
 
@@ -170,7 +170,7 @@ SubHunter/
 │   │   ├── providers/        # 7 个字幕库适配器
 │   │   └── tools/            # 解压工具目录（7zz 二进制不入库，运行 scripts/fetch-7zz.sh 获取）
 │   └── web/                  # 原生 HTML/CSS/JS 单页中文控制台（无 CDN）
-├── scripts/fetch-7zz.sh      # 下载官方 7-Zip Linux 静态版 7zz（自动/指定 x64、arm64）
+├── scripts/fetch-7zz.sh      # 下载官方 7-Zip Linux 静态版 7zzs 并保存为 7zz（自动/指定 x64、arm64）
 ├── tests/test_subhunter.py   # 自动化测试（模拟字幕库，不依赖外网）
 ├── fnos/                     # 飞牛原生 fpk 打包目录与 build.sh（fnos/package 为打包源文件）
 ├── CHANGELOG.md              # 版本更新日志
@@ -189,7 +189,7 @@ PYTHONPATH=app python3 -m subhunter --host 127.0.0.1 --port 18768 --data-dir /tm
 # 运行自动化测试
 python3 -m unittest discover -s tests -v
 
-# 获取内置 7zz（全新克隆源码后执行一次；自动识别当前主机 x64 / arm64，已存在默认跳过，加 --force 覆盖）
+# 获取内置静态解压工具（下载官方 7zzs 保存为 7zz；自动识别当前主机 x64 / arm64，已存在静态版默认跳过，加 --force 覆盖）
 bash scripts/fetch-7zz.sh
 
 # 构建 x86_64 飞牛 fpk（Linux 环境，需要 fnpack 与对应架构的 Python 3.12 运行时）
@@ -202,7 +202,7 @@ PLATFORM=arm RUNTIME_SRC=/path/to/python3.12-arm64 bash fnos/build.sh
 # 输出：dist/SubHunter-<版本>-fnos-arm64.fpk
 ```
 
-> ARM 构建说明：`PLATFORM=arm` 时脚本会校验内置 Python 运行时和 `7zz` 必须为 `aarch64` ELF（避免把 x86 二进制打进 ARM 包），并只在构建副本中把 `manifest` 的 `platform` 写为 `arm`；仓库里的 `fnos/package/manifest` 仍以 `x86` 作为版本管理基线。运行时默认依次查找 `fnos/runtime-arm64`、`fnos/runtime-arm`，也可用 `RUNTIME_SRC` 指定；`7zz` 默认查找 `app/subhunter/tools/7zz-arm64`，也可用 `SEVENZIP_BIN` 指定。运行时架构不匹配时构建会直接报错并提示。
+> ARM 构建说明：`PLATFORM=arm` 时脚本会校验内置 Python 运行时和 `7zz` 必须为 `aarch64` ELF，并强制要求 `7zz` 为静态链接版本（官方 7zzs，不依赖 `libstdc++` / `libgcc_s`），避免把 x86 或动态链接二进制打进 ARM 包；并只在构建副本中把 `manifest` 的 `platform` 写为 `arm`；仓库里的 `fnos/package/manifest` 仍以 `x86` 作为版本管理基线。运行时默认依次查找 `fnos/runtime-arm64`、`fnos/runtime-arm`，也可用 `RUNTIME_SRC` 指定；`7zz` 默认查找 `app/subhunter/tools/7zz-arm64`，也可用 `SEVENZIP_BIN` 指定。运行时架构不匹配时构建会直接报错并提示。
 >
 > 源码仓库说明：`dist/`、`fnos/build/`（构建中间目录）、`__pycache__` 及 3.6 MB 的第三方 `7zz` 二进制（含 `7zz-arm64`）均已通过 `.gitignore` 排除；`fnos/package` 下的 manifest、权限配置、生命周期脚本、图标与向导文件均已入库，可按上面命令完整重建双平台 `.fpk`。内置 Python 运行时需自备（目录下应有 `bin/python3.12` 与 `lib/python3.12`），通过 `RUNTIME_SRC` 指定。
 

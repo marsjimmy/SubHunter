@@ -7,7 +7,7 @@
 #   FNPACK=/path/to/fnpack         指定 fnpack（默认自动查找 ~/.cache/bin/fnpack133、fnpack123、PATH）
 #   RUNTIME_SRC=/path/to/runtime   指定对应架构的 Python 3.12 运行时目录（含 bin/python3.12 与 lib/）
 #                                  默认：x86 用 fnos/runtime；arm 优先 fnos/runtime-arm64、fnos/runtime-arm
-#   SEVENZIP_BIN=/path/to/7zz           指定对应架构的 7zz（默认：x86 用 tools/7zz；arm 优先 tools/7zz-arm64）
+#   SEVENZIP_BIN=/path/to/7zz           指定对应架构的静态 7zzs（默认：x86 用 tools/7zz；arm 优先 tools/7zz-arm64）
 #   STRIP=/path/to/strip                指定对应架构的 strip（默认：x86 用 strip；arm 优先 aarch64-linux-gnu-strip、llvm-strip）
 #
 # 示例：
@@ -147,6 +147,12 @@ else
     ZZ_HINT="请先执行：bash scripts/fetch-7zz.sh，或用 SEVENZIP_BIN 指定"
 fi
 check_target_binary "$SRC_7ZZ" "7zz 解压工具" "$ZZ_HINT"
+# 7zz 必须为官方静态版 7zzs，避免精简环境缺少 libstdc++ / libgcc_s 时无法解压
+if command -v readelf >/dev/null 2>&1 && readelf -d "$SRC_7ZZ" 2>/dev/null | grep -q 'NEEDED'; then
+    echo "错误：7zz 解压工具必须是静态链接版本（不能依赖 libstdc++ / libgcc_s 等动态库）：$SRC_7ZZ" >&2
+    echo "请重新执行 scripts/fetch-7zz.sh 获取官方静态版 7zzs。" >&2
+    exit 1
+fi
 
 VERSION="$(awk -F'=' '/^[[:space:]]*version[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' "$PKG/manifest")"
 if [ -z "$VERSION" ]; then

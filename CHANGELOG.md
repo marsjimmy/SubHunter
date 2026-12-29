@@ -3,7 +3,9 @@
 ## 未发布
 
 - 适配 ARM64（aarch64）平台：`fnos/build.sh` 支持 `PLATFORM=x86|arm` 目标平台，按架构校验内置 Python 3.12 运行时与 `7zz`，在构建副本中写入对应 `platform`，产物按 `SubHunter-<版本>-fnos-<架构>.fpk` 命名。
-- `scripts/fetch-7zz.sh` 支持自动识别主机架构或 `--arch x64|arm64` 下载对应架构的 7-Zip 静态版，并校验 ELF 架构。
+- `scripts/fetch-7zz.sh` 支持自动识别主机架构或 `--arch x64|arm64` 下载对应架构的官方 7-Zip 静态版 `7zzs` 并保存为 `7zz`，校验 ELF 架构与静态链接状态；`fnos/build.sh` 拒绝动态链接的 `7zz`。
+- 修复 ARM64 安装包内置的 `7zz` 为动态链接版本、在精简环境缺少 `libstdc++.so.6` / `libgcc_s.so.1` 时无法解压 RAR / 7Z 字幕包的问题，改为内置官方静态版 `7zzs`。
+- ARM64 安装包精简运行时体积（移除重复的 `libpython`、Tcl/Tk/Tkinter、`site-packages`、`idlelib`、`ensurepip` 等并 strip 符号表）。
 - 程序运行时解包字幕只选用与当前系统架构匹配的 `7zz` / 系统解压工具，避免在 ARM 设备上误用 x86 二进制导致 `Exec format error`。
 
 ## 1.0.6
