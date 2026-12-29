@@ -13,7 +13,8 @@ bash scripts/fetch-7zz.sh
 bash scripts/fetch-7zz.sh --arch arm64 --output app/subhunter/tools/7zz-arm64
 ```
 
-脚本会从 7-Zip 官网下载对应架构的 Linux 静态版 `7zzs` 并保存为 `7zz`，同时校验 ELF 架构和静态链接状态（可用 `SEVENZIP_URL=...` 指定镜像）。
+脚本从 7-Zip 的 GitHub 发布页下载 Linux 26.06，核对静态版 `7zzs` 的 SHA-256、ELF 架构和静态链接状态后保存。可用 `SEVENZIP_URL` 指定同版本镜像。
+
 - `fnos/build.sh` 打包时会校验 `7zz` 与目标平台（`x86` / `arm`）一致且为静态链接，并把对应架构的那一份放到安装包的 `app/subhunter/subhunter/tools/7zz`。
 - 如果未下载 `7zz`，程序会自动回退查找系统里的 `7zz` / `7z` / `unar` / `unrar` / `bsdtar`（会跳过与当前 CPU 架构不匹配的二进制）；都没有时 RAR/7Z 合集字幕会提示缺少解压工具。
 - 本目录的 `7-Zip-License.txt` 为 7-Zip 的许可证文件，随源码一并保留。

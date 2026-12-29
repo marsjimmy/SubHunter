@@ -5,7 +5,7 @@
 #   不指定 --arch 时自动识别当前主机架构；
 #   不指定 --output 时输出到 app/subhunter/tools/7zz（ARM 交叉构建可用 --output app/subhunter/tools/7zz-arm64）
 # 可用环境变量：
-#   SEVENZIP_URL   自定义下载地址（默认官方 7z2600-linux-<arch>.tar.xz）
+#   SEVENZIP_URL   自定义下载地址（默认官方 7z2606-linux-<arch>.tar.xz）
 #   SEVENZIP_ARCH  默认架构（x64 或 arm64，可被 --arch 覆盖）
 set -euo pipefail
 
@@ -66,10 +66,12 @@ case "$ARCH" in
     x86_64|x64|amd64)
         ARCH=x64
         EXPECTED_MACHINE="3e00"
+        EXPECTED_SHA="0b58a64e71ebdf53751cd954cad1cc552c6a11ef51336bee6acafbdc54c28c1f"
         ;;
     aarch64|arm64)
         ARCH=arm64
         EXPECTED_MACHINE="b700"
+        EXPECTED_SHA="265e45b5847392c0cd97a84acb6b3f9933c3e43d698fb5a2979f5e9a80c05758"
         ;;
     *)
         echo "不支持的架构：${ARCH}（仅支持 x64 / arm64）" >&2
@@ -108,23 +110,30 @@ is_static_elf() {
     fi
 }
 
+# 将两个平台固定到同一版官方静态文件，校验解包后的二进制。
+matches_release() {
+    local actual
+    actual="$(sha256sum "$1")" || return 1
+    [ "${actual%% *}" = "$EXPECTED_SHA" ]
+}
+
 if [ -f "$OUTPUT" ] && [ "$FORCE" != "1" ]; then
     existing_machine="$(elf_machine_hex "$OUTPUT" || true)"
-    if [ "$existing_machine" = "$EXPECTED_MACHINE" ] && is_static_elf "$OUTPUT"; then
+    if [ "$existing_machine" = "$EXPECTED_MACHINE" ] && is_static_elf "$OUTPUT" && matches_release "$OUTPUT"; then
         echo "已存在静态版（${ARCH}）：${OUTPUT}（如需重新下载请加 --force）"
         if can_run_arch && [ -x "$OUTPUT" ]; then
-            "$OUTPUT" 2>&1 | head -n 1 || true
+            "$OUTPUT" i | sed -n '2p'
         fi
         exit 0
     fi
     if [ "$existing_machine" = "$EXPECTED_MACHINE" ]; then
-        echo "已有 ${ARCH} 文件不是静态链接版，将重新下载官方静态版 7zzs..."
+        echo "正在更新 ${ARCH} 解压工具至 7-Zip 26.06 静态版…"
     else
         echo "已有文件不是 ${ARCH} 架构（现有 ELF machine=${existing_machine:-非 ELF}），将重新下载 ${ARCH} 版本..."
     fi
 fi
 
-URL="${SEVENZIP_URL:-https://www.7-zip.org/a/7z2600-linux-${ARCH}.tar.xz}"
+URL="${SEVENZIP_URL:-https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-${ARCH}.tar.xz}"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -144,11 +153,15 @@ if ! is_static_elf "$TMP/7zzs"; then
     echo "错误：下载的 7zzs 不是静态链接版本（仍依赖动态运行库），已终止。" >&2
     exit 1
 fi
+if ! matches_release "$TMP/7zzs"; then
+    echo "7-Zip 26.06 校验失败，保留现有文件。" >&2
+    exit 1
+fi
 install -d "$(dirname "$OUTPUT")"
 install -m 0755 "$TMP/7zzs" "$OUTPUT"
 echo "已安装静态版 7zzs（${ARCH}）：${OUTPUT}"
 if can_run_arch; then
-    "$OUTPUT" 2>&1 | head -n 1 || true
+    "$OUTPUT" i | sed -n '2p'
 else
     echo "当前主机为 $(uname -m)，已跳过运行 ${ARCH} 版 7zzs（交叉构建可直接使用）。"
 fi

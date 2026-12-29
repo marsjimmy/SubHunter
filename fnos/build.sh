@@ -8,6 +8,7 @@
 #   RUNTIME_SRC=/path/to/runtime   指定对应架构的 Python 3.12 运行时目录（含 bin/python3.12 与 lib/）
 #                                  默认：x86 用 fnos/runtime；arm 优先 fnos/runtime-arm64、fnos/runtime-arm
 #   SEVENZIP_BIN=/path/to/7zz           指定对应架构的静态 7zzs（默认：x86 用 tools/7zz；arm 优先 tools/7zz-arm64）
+#   默认保留运行时原始二进制。已重定位的解释器经 strip 处理后可能无法启动。
 #
 # 示例：
 #   # x86_64
@@ -20,12 +21,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PKG="${ROOT}/fnos/package"
-STAGE="${ROOT}/fnos/build/SubHunter"
 DIST="${ROOT}/dist"
 
 PLATFORM_RAW="${PLATFORM:-${TARGET_PLATFORM:-x86}}"
 case "$PLATFORM_RAW" in
-    x86|x86_64|amd64)
+    x86|x64|x86_64|amd64)
         PLATFORM="x86"
         ARCH_LABEL="x86_64"
         ELF_MACHINE="3e00"
@@ -159,7 +159,13 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 
-rm -rf "$STAGE"
+# 不同架构使用独立临时目录，避免并行构建时互相覆盖。
+FNPACK="$(command -v "$FNPACK")"
+FNPACK="$(realpath "$FNPACK")"
+mkdir -p "$ROOT/fnos/build"
+WORK="$(mktemp -d "$ROOT/fnos/build/$ARCH_LABEL.XXXXXXXX")"
+trap 'rm -rf -- "$WORK"' EXIT
+STAGE="$WORK/SubHunter"
 mkdir -p "$STAGE/config" "$STAGE/cmd" "$STAGE/app/ui/images" \
          "$STAGE/app/subhunter/subhunter/tools" "$STAGE/app/subhunter/web" \
          "$STAGE/app/runtime/bin" "$STAGE/app/runtime/lib" "$DIST"
@@ -177,7 +183,7 @@ cp "$PKG/cmd/"* "$STAGE/cmd/"
 chmod +x "$STAGE/cmd/"*
 cp "$PKG/ICON.PNG" "$PKG/ICON_256.PNG" "$STAGE/"
 cp -r "$PKG/app/ui/." "$STAGE/app/ui/"
-cp -r "${ROOT}/fnos/wizard" "$STAGE/wizard" 2>/dev/null || true
+cp -r "${ROOT}/fnos/wizard" "$STAGE/wizard"
 
 # 2. 应用源码与前端静态资源（排除本地缓存与所有架构的 7zz，随后只放入目标架构那一份）
 (cd "${ROOT}/app/subhunter" && tar \
@@ -218,17 +224,21 @@ rm -rf \
 if command -v readelf >/dev/null 2>&1 && ! readelf -d "$RUNTIME_STAGE/bin/python3.12" 2>/dev/null | grep -q 'NEEDED.*libpython'; then
     rm -f "$RUNTIME_STAGE"/lib/libpython3.12.so* "$RUNTIME_STAGE"/lib/libpython3.so*
 fi
-# 注意：不要对内置 Python 主程序执行 strip --strip-unneeded。
-# 部分 x86_64 Python 3.12 构建的 .dynstr 段布局特殊，strip 后会破坏符号版本信息，
-# 导致启动时报「no version information available / undefined symbol」，因此保持原样。
+# 保留 Python 和扩展模块的原始二进制，不对已重定位的 ELF 再做 strip。
+cmp "$RUNTIME_SRC/bin/python3.12" "$RUNTIME_STAGE/bin/python3.12"
+case "$(uname -m):$PLATFORM" in
+    x86_64:x86|amd64:x86|aarch64:arm|arm64:arm)
+        PYTHONPATH="$STAGE/app/subhunter" "$RUNTIME_STAGE/bin/python3.12" -B -s -c \
+            'import sqlite3, ssl, subhunter.server, subhunter.watcher'
+        "$STAGE/app/subhunter/subhunter/tools/7zz" i >/dev/null
+        ;;
+esac
 
-# 4. 打包（无开发者签名，使用 --nosign）
-cd "${ROOT}/fnos/build"
-rm -f "${ROOT}/fnos/build/"*.fpk
+# 4. 在独立目录中打包，不清理其他构建产物。
+cd "$WORK"
 "$FNPACK" build --directory "$STAGE" --nosign
-
-OUT="$(ls -t "${ROOT}/fnos/build/"*.fpk 2>/dev/null | head -n 1 || true)"
-if [ -z "$OUT" ]; then
+OUT="$WORK/SubHunter.fpk"
+if [ ! -s "$OUT" ]; then
     echo "fnpack 未生成 .fpk" >&2
     exit 1
 fi

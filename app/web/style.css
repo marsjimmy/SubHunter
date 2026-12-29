@@ -384,3 +384,10 @@ fieldset.block legend { padding: 0 6px; font-weight: 650; font-size: 13.5px; col
   .stats-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
   .btn { padding: 8px 11px; }
 }
+
+#fnosTestResult { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14em; overflow: auto; }
+.provider-order summary { cursor: pointer; font-size: 14px; font-weight: 600; }
+.provider-order p { margin: 8px 0; }
+#providerOrder { padding-left: 22px; margin: 6px 0; font-size: 13px; }
+#providerOrder li div { display: flex; align-items: center; gap: 6px; padding: 3px 0; }
+#providerOrder span { margin-right: auto; overflow-wrap: anywhere; }

@@ -6,7 +6,7 @@ from typing import Any
 
 from ..httpclient import NetworkError
 from ..matcher import Candidate
-from ..parser import MediaInfo
+from ..parser import MediaInfo, has_cjk
 from ..util import normalize_lang
 from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
 
@@ -97,7 +97,7 @@ class AssrtProvider(Provider):
         wanted = set(ctx.languages)
         last_err: ProviderError | None = None
         for q, is_episode_query in queries:
-            if len(q.strip()) < 2:
+            if len(q.strip()) < 2 and not has_cjk(q):
                 continue
             params: dict[str, Any] = {"token": token, "q": q, "cnt": 15, "pos": 0}
             if is_episode_query and media.is_tv:

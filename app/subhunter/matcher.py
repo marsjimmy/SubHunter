@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, asdict
 from difflib import SequenceMatcher
 from typing import Any
 
+from .episodes import markers
 from .parser import MediaInfo
 from .util import normalize_title
 
@@ -53,21 +54,14 @@ def _episode_info(text: str) -> dict[str, Any]:
     if not text:
         return out
     low = text.lower()
-    for m in re.finditer(r"(?i)s(\d{1,2})[ ._-]?e(\d{1,3})", low):
-        out["pairs"].add((int(m.group(1)), int(m.group(2))))
-    for m in re.finditer(r"(?i)(?:^|[^a-z0-9])(\d{1,2})x(\d{1,3})(?:[^a-z0-9]|$)", low):
-        out["pairs"].add((int(m.group(1)), int(m.group(2))))
-    for m in re.finditer(r"(?i)s(\d{1,2})(?![ ._-]?e\d)", low):
-        out["seasons"].add(int(m.group(1)))
-    for m in re.finditer(r"(?i)season[ ._-]?(\d{1,2})", low):
-        out["seasons"].add(int(m.group(1)))
-    for m in re.finditer(r"第\s*(\d{1,2})\s*季", text):
-        out["seasons"].add(int(m.group(1)))
-    for m in re.finditer(r"第\s*(\d{1,3})\s*[集话話期]", text):
-        out["episodes"].add(int(m.group(1)))
-    for m in re.finditer(r"(?i)(?:^|[^a-z0-9])ep[ ._-]?(\d{1,3})(?:[^a-z0-9]|$)", low):
-        out["episodes"].add(int(m.group(1)))
-    if re.search(r"(?i)complete|season[ ._-]?\d+[ ._-]?(?:complete|pack)|全集|全\d+集|整季|全季|合集|season\s*pack|full[ ._-]?season|s\d{1,2}\s*$", low):
+    for mark in markers(text):
+        if mark.season is not None and mark.episode is not None:
+            out["pairs"].add((mark.season, mark.episode))
+        elif mark.season is not None:
+            out["seasons"].add(mark.season)
+        elif mark.episode is not None:
+            out["episodes"].add(mark.episode)
+    if re.search(r"(?i)complete|season[ ._-]?\d+[ ._-]?(?:complete|pack)|全集|[全共]\s*\d+\s*集|整季|全季|合集|season\s*pack|full[ ._-]?season|s\d{1,2}\s*$", low):
         out["pack"] = True
     return out
 
@@ -82,6 +76,9 @@ def title_similarity(a: str, b: str) -> float:
         return 0.0
     if na == nb:
         return 1.0
+    # 单字片名只匹配独立词及其后的年份、季集、画质，避免“她”误中“她的故事”。
+    if len(na) == 1:
+        return 0.95 if re.match(rf"^{re.escape(na)} (?:19\d\d|20\d\d|s\d|ep?\d|第|1080p|2160p|720p|4k)", nb) else 0.0
     if len(na) >= 2 and len(nb) >= 2 and (na in nb or nb in na):
         shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
         ratio = len(shorter) / max(len(longer), 1)
@@ -163,7 +160,10 @@ def score_candidate(
     # ---- 年份 ----
     year_score = 0.0
     if media.year:
-        if cand.year:
+        # 首播年份与单集播出年份可能相差数年，仍须检查季集。
+        if media.is_tv and cand.year and int(cand.year) != media.year:
+            year_score = 0.0
+        elif cand.year:
             diff = abs(int(cand.year) - int(media.year))
             if diff == 0:
                 year_score = 20.0
@@ -177,7 +177,7 @@ def score_candidate(
             years = _year_tokens(full_text)
             if media.year in years:
                 year_score = 16.0
-            elif years and all(abs(y - media.year) > 1 for y in years):
+            elif not media.is_tv and years and all(abs(y - media.year) > 1 for y in years):
                 year_score = -6.0
         score += year_score
         detail["year"] = year_score
@@ -187,39 +187,45 @@ def score_candidate(
     if media.is_tv:
         target_s = media.season if media.season is not None else 1
         target_e = media.episode
-        if target_e is None:
-            # 手动搜索可以只填季数，不能把空集数当成数字格式化。
-            if media.season is not None and cand.season is not None and media.season != cand.season:
+        if cand.is_tv is False:
+            return reject("目标是剧集，候选是电影字幕")
+        if media.season is not None and cand.season is not None and media.season != cand.season:
+            return reject("季数不符")
+        if target_e is not None and cand.episode is not None and target_e != cand.episode:
+            return reject("集数不符")
+        info = _episode_info(full_text)
+        pairs, episodes, seasons = info["pairs"], info["episodes"], info["seasons"]
+        if cand.season is not None:
+            seasons.add(cand.season)
+        if cand.episode is not None:
+            episodes.add(cand.episode)
+        # SubDL 只展示部分包内文件名，真正的集号在解包后核对。
+        full_season = bool((cand.ref or {}).get("full_season"))
+        if target_e is None or full_season:
+            marked = seasons | {s for s, _ in pairs}
+            if media.season is not None and marked and target_s not in marked:
                 return reject("季数不符")
-            if cand.is_tv is False:
-                return reject("目标是剧集，候选是电影字幕")
-            if cand.season is not None and media.season == cand.season:
+            if full_season or target_s in marked:
                 episode_score = 8.0
-        elif cand.season is not None and cand.episode is not None:
-            if int(cand.season) != int(target_s) or int(cand.episode) != int(target_e):
-                return reject(f"季集不符（S{cand.season:02d}E{cand.episode:02d} ≠ S{target_s:02d}E{target_e:02d}）")
-            episode_score = 30.0
-        else:
-            info = _episode_info(full_text)
-            pairs = info["pairs"]
-            episodes = info["episodes"]
-            seasons = info["seasons"]
-            matched_pair = any(s == target_s and e == target_e for s, e in pairs)
-            matched_ep_only = (not pairs) and (target_e in episodes)
-            if matched_pair or matched_ep_only:
-                if pairs and seasons and target_s not in seasons and not matched_pair:
-                    return reject("季数不符")
-                episode_score = 30.0
-            elif pairs or episodes:
-                # 明确标出了其他集数 -> 拒绝
+        elif pairs:
+            if (target_s, target_e) not in pairs:
                 return reject(f"季集不符（应为 S{target_s:02d}E{target_e:02d}）")
-            elif info["pack"] or target_s in seasons:
-                if seasons and target_s not in seasons:
-                    return reject("季数不符")
-                episode_score = 8.0  # 整季包，需解包后再挑对应集
-                detail["pack"] = True
-            else:
-                return reject("未标明集数，无法确认对应剧集")
+            episode_score = 30.0
+            detail["exact_episode"] = len(pairs) == 1 and not info["pack"] and not (episodes - {target_e})
+        elif seasons and target_s not in seasons:
+            return reject("季数不符")
+        elif episodes:
+            if target_e not in episodes:
+                return reject("集数不符")
+            episode_score = 30.0
+            detail["exact_episode"] = seasons == {target_s} and len(episodes) == 1 and not info["pack"]
+        elif info["pack"] or target_s in seasons:
+            episode_score = 8.0
+            detail["pack"] = True
+        else:
+            return reject("未标明集数，无法确认对应剧集")
+        if target_e is not None and (full_season or info["pack"] or len(pairs) > 1 or len(episodes) > 1):
+            detail["pack"] = True
         score += episode_score
         detail["episode"] = episode_score
     else:
@@ -228,7 +234,7 @@ def score_candidate(
         if cand.season is not None or cand.episode is not None:
             return reject("目标是电影，候选标明了季集")
         info = _episode_info(full_text)
-        if info["pairs"]:
+        if info["pairs"] or info["episodes"] or info["seasons"]:
             return reject("目标是电影，候选是剧集字幕")
 
     # ---- 发布组 / 分辨率 / 片源 ----
@@ -261,11 +267,9 @@ def score_candidate(
     lang_score = 26.0 if rank == 0 else (15.0 if rank == 1 else 6.0)
     if is_bi and prefer_bilingual:
         lang_score += 6.0
-    # 双语字幕本身对中文用户更友好：当作简中首选顺位时，如果首选是简中给足分数
-    if cand.language == "zh-Bi" and languages and languages[0] in ("zh-Hans", "zh-Hant", "zh-Bi"):
-        lang_score = max(lang_score, 26.0 + (6.0 if prefer_bilingual else 0.0))
     score += lang_score
     detail["language"] = lang_score
+    detail["language_rank"] = rank
 
     # ---- 热度（最多 5 分） ----
     pop = 0.0
@@ -306,6 +310,18 @@ def rank_candidates(
             rejected.append(scored)
     accepted.sort(key=lambda c: (c.score, c.downloads or 0), reverse=True)
     return accepted, rejected
+
+
+def strong_match(media: MediaInfo, cand: Candidate, threshold: int) -> bool:
+    """首选语言且片名与年份或季集可靠时才提前尝试。"""
+    detail = cand.score_detail
+    if cand.score < max(75, threshold) or detail.get("language_rank") != 0:
+        return False
+    if detail.get("title_similarity", 0) < 0.9:
+        return False
+    if media.is_tv:
+        return bool(detail.get("exact_episode") and not detail.get("pack"))
+    return detail.get("year", 0) >= 16
 
 
 def media_from_query(

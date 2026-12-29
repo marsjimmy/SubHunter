@@ -8,8 +8,7 @@ from typing import Any
 
 from ..httpclient import NetworkError
 from ..matcher import Candidate
-from ..parser import MediaInfo
-from ..util import clean_text
+from ..parser import MediaInfo, has_cjk
 from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
 
 _LANG_CODES = {
@@ -65,7 +64,7 @@ class SubDLProvider(Provider):
                 cand_lang = "zh-Bi"
             season = sub.get("season") if isinstance(sub.get("season"), int) else None
             episode = sub.get("episode") if isinstance(sub.get("episode"), int) else None
-            full_season = bool(sub.get("full_season"))
+            full_season = str(sub.get("full_season")).lower() in ("1", "true")
             fmt = "srt"
             low_name = (name or release_name).lower()
             for ext in ("ass", "ssa", "sup", "vtt", "sub"):
@@ -87,7 +86,7 @@ class SubDLProvider(Provider):
                 uploader=str(sub.get("author") or "") if isinstance(sub.get("author"), str) else "",
                 downloads=downloads,
                 year=work_year,
-                season=None if full_season else season,
+                season=season,
                 episode=None if full_season else episode,
                 is_tv=bool(media.is_tv),
                 note="整季合集" if full_season else str(sub.get("comment") or "")[:160],
@@ -115,7 +114,7 @@ class SubDLProvider(Provider):
         for lang, code in lang_codes[:3]:
             lang_out: list[Candidate] = []
             for title in titles:
-                if len(title.strip()) < 2:
+                if len(title.strip()) < 2 and not has_cjk(title):
                     continue
                 base_params: dict[str, Any] = {
                     "api_key": api_key,
@@ -129,9 +128,12 @@ class SubDLProvider(Provider):
                 }
                 if media.year:
                     base_params["year"] = media.year
-                if media.is_tv and media.episode is not None:
-                    base_params["season_number"] = media.season if media.season is not None else 1
-                    base_params["episode_number"] = media.episode
+                if media.is_tv:
+                    if media.season is not None:
+                        base_params["season_number"] = media.season
+                    if media.episode is not None:
+                        base_params.setdefault("season_number", 1)
+                        base_params["episode_number"] = media.episode
                 attempts = [base_params]
                 if "year" in base_params:
                     no_year = dict(base_params)

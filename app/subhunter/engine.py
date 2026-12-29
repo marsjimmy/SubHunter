@@ -12,7 +12,8 @@ import tempfile
 import threading
 import time
 import uuid
-from typing import Any
+from functools import lru_cache
+from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 from . import __version__, gateway
@@ -25,7 +26,7 @@ from .config import (
 )
 from .db import Database
 from .fnos_media import FnMediaLinker
-from .matcher import Candidate, media_from_query, rank_candidates
+from .matcher import Candidate, media_from_query, rank_candidates, strong_match
 from .metadata import DEFAULT_TMDB_API_BASE, MetadataError, tmdb_lookup_aliases
 from .parser import (
     MediaInfo,
@@ -36,6 +37,8 @@ from .parser import (
     is_excluded_name,
     is_junk_dir,
     media_kind,
+    nfo_index,
+    NfoIndex,
     output_subtitle_path,
     read_strm_file,
     subtitle_format_of,
@@ -211,6 +214,7 @@ class Engine:
 
         self._workers: list[threading.Thread] = []
         self._workers_lock = threading.RLock()
+        self._worker_target = 0
 
         self._scan_lock = threading.Lock()
         self._scan_meta_lock = threading.RLock()
@@ -251,7 +255,7 @@ class Engine:
             pass
         self._log("info", "system", f"字幕猎手 v{__version__} 服务已启动", self.data_dir)
         cfg = self.settings_snapshot()
-        self._spawn_workers()
+        self._resize_workers(cfg["workers"])
         try:
             from .watcher import FsWatcher
             self.watcher = FsWatcher(self)
@@ -298,12 +302,14 @@ class Engine:
     # ------------------------------------------------------------------
     # 日志与设置
     # ------------------------------------------------------------------
-    def _notify_fnos(self, subtitle_path: str) -> None:
+    def _notify_fnos(self, subtitle_path: str, cfg: dict[str, Any]) -> None:
         """字幕写入成功后，通知飞牛影视刷新所在媒体库目录；失败不影响下载。"""
+        if not cfg.get("fnos_enabled"):
+            return
         try:
             self.fnos_link.notify(subtitle_path)
-        except Exception as exc:
-            self._log("warn", "fnos", f"飞牛影视联动通知失败：{exc}")
+        except Exception:
+            self._log("warn", "fnos", "无法提交影视刷新请求")
 
     def _log(self, level: str, category: str, message: str, detail: str = "") -> None:
         self.db.add_event(level, category, message, detail)
@@ -319,10 +325,12 @@ class Engine:
     def settings_snapshot(self) -> dict[str, Any]:
         return load_settings(self.db)
 
-    def apply_settings(self) -> dict[str, Any]:
+    def apply_settings(self, previous: dict[str, Any] | None = None) -> dict[str, Any]:
         cfg = self.settings_snapshot()
-        self._spawn_workers()
-        if self.watcher is not None:
+        self.fnos_link.reload()
+        self._resize_workers(cfg["workers"])
+        reload_watch = previous is None or any(cfg[k] != previous.get(k) for k in ("watch_enabled", "media_dirs"))
+        if self.watcher is not None and reload_watch:
             try:
                 self.watcher.reload()
             except Exception:
@@ -425,6 +433,7 @@ class Engine:
 
     def _scan_dirs(self, dirs: list[str], cfg: dict[str, Any], full: bool) -> dict[str, Any]:
         summary = {"scanned": 0, "added": 0, "updated": 0, "requeued": 0, "removed": 0, "errors": []}
+        index = lru_cache(maxsize=8)(nfo_index)
         for root in dirs:
             if not gateway.can_access(root) or not os.path.isdir(root):
                 summary["errors"].append(f"目录不存在或不可访问：{root}")
@@ -438,7 +447,7 @@ class Engine:
                 seen.add(path)
                 summary["scanned"] += 1
                 try:
-                    self._consider_file(path, kind, cfg, full, summary, source="scan")
+                    self._consider_file(path, kind, cfg, full, summary, index=index)
                 except Exception as exc:
                     summary["errors"].append(f"{os.path.basename(path)}: {exc}")
                 if summary["scanned"] % 25 == 0:
@@ -540,7 +549,8 @@ class Engine:
         )
         cache_key = "|".join([
             "tv" if info.is_tv else "movie",
-            str(info.year or ""),
+            str(info.year or ""), str(info.from_nfo.get("tmdb_id") or ""),
+            str(info.from_nfo.get("imdb_id") or ""), base_url,
             "|".join(re.sub(r"[^0-9a-z\u3400-\u9fff]+", "", t.casefold()) for t in titles),
         ])
         now = time.time()
@@ -611,9 +621,23 @@ class Engine:
             "strm_url": info.strm_url,
         }
 
+    @staticmethod
+    def _recognition_changed(rec: dict[str, Any], info: MediaInfo) -> bool:
+        if any(rec.get(k) != getattr(info, k) for k in ("title", "year", "is_tv", "season", "episode")):
+            return True
+        try:
+            previous = json.loads(rec.get("parsed_json") or "{}")
+        except (ValueError, TypeError):
+            return True
+        if not isinstance(previous, dict) or previous.get("from_nfo", {}) != info.from_nfo:
+            return True
+        # 数据库里可能含有 TMDB 补全的别名，只比较本地新得到的片名。
+        known = [rec.get("title"), rec.get("alt_title"), *(previous.get("aliases") or [])]
+        return any(a and a not in known for a in [info.alt_title, *info.aliases])
+
     def _consider_file(
         self, path: str, kind: str, cfg: dict[str, Any], full: bool,
-        summary: dict[str, Any], source: str = "scan",
+        summary: dict[str, Any], source: str = "scan", index: NfoIndex = nfo_index,
     ) -> bool:
         """处理单个媒体文件：新增 / 变更 / 全量重置 / 丢失字幕检测。返回是否被加入队列。"""
         name = os.path.basename(path)
@@ -635,7 +659,7 @@ class Engine:
         with self._register_lock:
             rec = self.db.get_media_by_path(path)
             if rec is None:
-                info = build_media_info(path)
+                info = build_media_info(path, index)
                 data = self._media_fields(path, kind, info, st, fp)
                 data.update(
                     status="pending", force=1 if full else 0, attempts=0, error="",
@@ -668,8 +692,12 @@ class Engine:
             langs, plain = existing_language_coverage(existing, path)
             complete = set(desired) <= covered_languages(langs, plain, desired, cfg["prefer_bilingual"])
 
-            if changed:
-                info = build_media_info(path)
+            info = None
+            if not changed and not full and status in ("not_found", "failed") and not complete:
+                info = build_media_info(path, index)
+                changed = self._recognition_changed(rec, info)
+            if changed or full:
+                info = info or build_media_info(path, index)
                 updates.update(self._media_fields(path, kind, info, st, fp))
                 updates.update(
                     status="pending", force=1 if full else 0, attempts=0, error="", score=None,
@@ -677,18 +705,8 @@ class Engine:
                     best_candidate_json="", existing_subs_json=existing_json,
                 )
                 self.db.update_media(mid, **updates)
-                summary["updated"] = summary.get("updated", 0) + 1
-                queued = self._enqueue(mid)
-            elif full:
-                info = build_media_info(path)
-                updates.update(self._media_fields(path, kind, info, st, fp))
-                updates.update(
-                    status="pending", force=1, attempts=0, error="", score=None, provider="",
-                    subtitle_path="", subtitle_lang="", subtitle_release="", best_candidate_json="",
-                    existing_subs_json=existing_json,
-                )
-                self.db.update_media(mid, **updates)
-                summary["requeued"] = summary.get("requeued", 0) + 1
+                key = "updated" if changed else "requeued"
+                summary[key] = summary.get(key, 0) + 1
                 queued = self._enqueue(mid)
             elif status == "pending":
                 updates["existing_subs_json"] = existing_json
@@ -706,25 +724,16 @@ class Engine:
                 if not complete:
                     summary["requeued"] += 1
                     queued = self._enqueue(mid)
-            elif status == "not_found":
-                if complete:
-                    updates.update(status="skipped", error="已有所选语言的字幕", existing_subs_json=existing_json,
-                                   subtitle_path=existing[0], force=0)
-                    self.db.update_media(mid, **updates)
-                else:
-                    self.db.update_media(mid, **updates)
-            elif status == "failed":
-                if complete:
-                    updates.update(status="skipped", error="已有所选语言的字幕", existing_subs_json=existing_json,
-                                   subtitle_path=existing[0], force=0)
-                    self.db.update_media(mid, **updates)
-                elif int(rec.get("attempts") or 0) < int(cfg.get("max_attempts", 3)) and not rec.get("force"):
-                    updates.update(status="pending", error="", force=0)
-                    self.db.update_media(mid, **updates)
-                    summary["requeued"] = summary.get("requeued", 0) + 1
-                    queued = self._enqueue(mid)
-                else:
-                    self.db.update_media(mid, **updates)
+            elif status in ("not_found", "failed") and complete:
+                updates.update(status="skipped", error="已有所选语言的字幕", existing_subs_json=existing_json,
+                               subtitle_path=existing[0], force=0)
+                self.db.update_media(mid, **updates)
+            elif (status == "failed" and int(rec.get("attempts") or 0) < int(cfg["max_attempts"])
+                  and not rec.get("force")):
+                updates.update(status="pending", error="", force=0)
+                self.db.update_media(mid, **updates)
+                summary["requeued"] = summary.get("requeued", 0) + 1
+                queued = self._enqueue(mid)
             else:
                 self.db.update_media(mid, **updates)
             return queued
@@ -769,29 +778,25 @@ class Engine:
         self._queue.put(media_id)
         return True
 
-    def _desired_workers(self) -> int:
-        try:
-            return max(1, min(6, int(self.settings_snapshot().get("workers", 2))))
-        except Exception:
-            return 2
-
-    def _spawn_workers(self) -> None:
+    def _resize_workers(self, desired: int) -> None:
+        # 启动、保存时同步并发数。空闲线程无需每半秒查询一次数据库。
         with self._workers_lock:
+            self._worker_target = desired
             self._workers = [t for t in self._workers if t.is_alive()]
-            desired = self._desired_workers()
             while len(self._workers) < desired:
-                idx = len(self._workers)
-                t = threading.Thread(target=self._worker_loop, args=(idx,), name=f"subhunter-worker-{idx}", daemon=True)
+                t = threading.Thread(target=self._worker_loop, name="subhunter-worker", daemon=True)
                 t.start()
                 self._workers.append(t)
 
-    def _worker_loop(self, idx: int) -> None:
+    def _worker_loop(self) -> None:
         while not self._stop.is_set():
+            with self._workers_lock:
+                if len(self._workers) > self._worker_target:
+                    self._workers.remove(threading.current_thread())
+                    return
             try:
                 mid = self._queue.get(timeout=0.5)
             except queue.Empty:
-                if idx >= self._desired_workers():
-                    break
                 continue
             if mid == -1:
                 try:
@@ -900,6 +905,40 @@ class Engine:
             raise SubtitleError(f"保存字幕失败：{exc.strerror or exc}") from exc
         return out_path
 
+    def _search_provider(
+        self, provider: Provider, media: MediaInfo, ctx: ProviderContext,
+        errors: list[dict[str, str]], filename: str = "",
+    ) -> list[Candidate]:
+        try:
+            found = provider.search(media, ctx)
+        except ProviderError as exc:
+            message, kind = exc.message, exc.kind
+        except Exception as exc:
+            message, kind = f"内部错误：{exc}", "error"
+        else:
+            self.db.bump_usage(provider.id, "searched")
+            return found
+        errors.append({"provider": provider.id, "name": provider.name, "message": message, "kind": kind})
+        self.db.bump_usage(provider.id, "failed")
+        if filename:
+            self._log("warn", "provider", f"{provider.name} 搜索失败：{message}", filename)
+        return []
+
+    @staticmethod
+    def _prepare_subtitle(dl: DownloadResult, cand: Candidate, info: MediaInfo, cfg: dict[str, Any]):
+        season = info.season if info.season is not None else cand.season
+        episode = info.episode if info.episode is not None else cand.episode
+        files = extract_subtitle_files(dl.filename, dl.data)
+        if info.is_tv and episode is None and len(files) > 1:
+            raise SubtitleError("压缩包内有多个字幕，请填写集数后重搜")
+        chosen = choose_best_file(
+            files, is_tv=info.is_tv, season=season, episode=episode,
+            language=cand.language, fmt_hint=cand.fmt, require_episode=bool(cand.score_detail.get("pack")),
+        )
+        fmt = chosen.fmt or subtitle_format_of(chosen.name) or cand.fmt or "srt"
+        data = validate_and_normalize(chosen.data, fmt, to_utf8=bool(cfg.get("convert_utf8", True)))
+        return fmt, data, refine_language(cand.language, data)
+
     def _process_media(self, mid: int) -> None:
         rec = self.db.get_media(mid)
         if not rec:
@@ -943,18 +982,6 @@ class Engine:
         except Exception as exc:
             update(status="failed", error=f"解析媒体信息失败：{exc}", attempts=int(rec.get("attempts") or 0) + 1, force=0)
             return
-        before_alt = info.alt_title
-        before_aliases = list(info.aliases)
-        try:
-            self._enrich_media_aliases(info, cfg)
-        except Exception:
-            pass
-        if info.alt_title != before_alt or info.aliases != before_aliases:
-            try:
-                update(alt_title=info.alt_title, parsed_json=json.dumps(info.to_dict(), ensure_ascii=False))
-            except Exception:
-                pass
-
         existing = find_existing_subtitles(path)
         existing_json = json.dumps(existing, ensure_ascii=False)
         desired: list[str] = cfg.get("languages") or ["zh-Hans", "en"]
@@ -986,6 +1013,21 @@ class Engine:
             # （已有字幕是否允许覆盖由 _resolve_output_path 根据是否本软件下载判断）
             missing = list(desired)
 
+        if info.title or info.from_nfo.get("tmdb_id") or info.from_nfo.get("imdb_id"):
+            try:
+                self._enrich_media_aliases(info, cfg)
+            except Exception:
+                pass
+        if self._recognition_changed(rec, info):
+            update(title=info.title, alt_title=info.alt_title, year=info.year, is_tv=int(info.is_tv),
+                   season=info.season, episode=info.episode, parsed_json=json.dumps(info.to_dict(), ensure_ascii=False))
+        titles = info.search_titles()
+        if not titles or (info.is_tv and info.episode is None):
+            reason = "未识别片名" if not titles else "未识别集数"
+            update(status="not_found", error=f"{reason}，请手动搜索或补充 NFO", attempts=0,
+                   force=0, existing_subs_json=existing_json)
+            return
+
         provider_instances = self._get_providers(cfg)
         order: list[str] = [pid for pid in (cfg.get("provider_order") or []) if pid in provider_instances]
         enabled = [
@@ -1003,103 +1045,58 @@ class Engine:
             return
 
         ctx = ProviderContext(languages=missing, timeout=float(cfg.get("request_timeout", 20)), data_dir=self.data_dir)
-        all_candidates: list[Candidate] = []
         errors: list[dict[str, str]] = []
-        ok_providers = 0
-        for provider in enabled:
-            if not self.db.query_one("SELECT 1 FROM media WHERE id=? AND status='searching'", (mid,)):
-                return
-            if self._stop.is_set():
-                update(status="pending", force=rec.get("force") or 0)
-                return
-            try:
-                found = provider.search(info, ctx)
-                ok_providers += 1
-                self.db.bump_usage(provider.id, "searched")
-                all_candidates.extend(found)
-            except ProviderError as exc:
-                errors.append({"provider": provider.id, "name": provider.name, "message": exc.message, "kind": exc.kind})
-                self.db.bump_usage(provider.id, "failed")
-                self._log("warn", "provider", f"{provider.name} 搜索失败：{exc.message}", f"{name}（kind={exc.kind}）")
-            except Exception as exc:
-                errors.append({"provider": provider.id, "name": provider.name, "message": f"内部错误：{exc}", "kind": "error"})
-                self.db.bump_usage(provider.id, "failed")
-                self._log("warn", "provider", f"{provider.name} 搜索异常：{exc}", name)
-
-        if ok_providers == 0 and errors:
-            reason = "；".join(f"{e['name']}：{e['message']}" for e in errors[:3])
-            update(status="failed", error=f"字幕库搜索全部失败：{reason}",
-                attempts=int(rec.get("attempts") or 0) + 1, force=0, existing_subs_json=existing_json,
-            )
-            self._log("error", "search", f"搜索失败：{name}（{len(errors)} 个字幕库均出错）", reason)
-            return
-
-        accepted, rejected = rank_candidates(info, all_candidates, missing, prefer_bilingual=prefer_bi)
+        searched: list[str] = []
+        accepted: list[Candidate] = []
+        rejected: list[Candidate] = []
         threshold = int(cfg.get("auto_threshold", 50))
-        err_note = f"（另有 {len(errors)} 个字幕库请求失败）" if errors else ""
-
-        if not accepted:
-            rejected_sorted = sorted(rejected, key=lambda c: c.score, reverse=True)
-            best_json = ""
-            if rejected_sorted:
-                top_rej = rejected_sorted[0]
-                best = top_rej.public_dict()
-                best["provider_name"] = PROVIDER_SPEC_BY_ID.get(top_rej.provider, {}).get("name", top_rej.provider)
-                best_json = json.dumps(best, ensure_ascii=False)
-                msg = f"共 {len(all_candidates)} 条候选均未通过匹配（示例：{top_rej.reject_reason or '评分过低'}）{err_note}"
-            else:
-                msg = f"未搜索到候选字幕{err_note}"
-            update(status="not_found", score=None, provider="", error=msg,
-                best_candidate_json=best_json, attempts=0, force=0, existing_subs_json=existing_json,
-            )
-            self._log("info", "search", f"未找到匹配字幕：{name}", msg)
-            return
-
-        top = accepted[0]
-        if top.score < threshold:
-            best = top.public_dict()
-            best["provider_name"] = PROVIDER_SPEC_BY_ID.get(top.provider, {}).get("name", top.provider)
-            msg = f"最佳匹配「{top.title or top.release_name}」评分 {top.score} 低于自动下载阈值 {threshold}{err_note}"
-            update(status="not_found", score=top.score, provider=top.provider, error=msg,
-                best_candidate_json=json.dumps(best, ensure_ascii=False), attempts=0, force=0,
-                existing_subs_json=existing_json,
-            )
-            self._log("info", "search", f"未自动下载：{name}（最高分 {top.score} < 阈值 {threshold}）", msg)
-            return
-
-        pool = [c for c in accepted if c.score >= threshold]
-        # 先覆盖每个字幕库的最佳候选，再补充整体高分候选，最多尝试 5 个，避免单一字幕库失败导致整体失败
-        to_try: list[Candidate] = []
-        seen_pids: set[str] = set()
-        for c in pool:
-            if c.provider not in seen_pids:
-                to_try.append(c)
-                seen_pids.add(c.provider)
-        for c in pool:
-            if len(to_try) >= 5:
-                break
-            if c not in to_try:
-                to_try.append(c)
-        to_try = sorted(to_try[:5], key=lambda c: (c.score, c.downloads or 0), reverse=True)
-        attempt_errors: list[str] = []
         blocked_providers: set[str] = set()
-        written = False
-        for cand in to_try:
-            if self._stop.is_set() or not self.db.query_one("SELECT 1 FROM media WHERE id=? AND status='searching'", (mid,)):
-                return
+        attempt_errors: list[str] = []
+        tried: set[tuple[str, str]] = set()
+        limit = max(5, len(enabled))
+
+        def searching() -> bool:
+            return not self._stop.is_set() and bool(self.db.query_one(
+                "SELECT 1 FROM media WHERE id=? AND status='searching'", (mid,)
+            ))
+
+        def candidates() -> Iterator[Candidate]:
+            # 写入成功才停止搜索。失败则继续查下一库，保留其余候选供最后比选。
+            for provider in enabled:
+                if not searching():
+                    return
+                searched.append(provider.name)
+                found = self._search_provider(provider, info, ctx, errors, name)
+                good, bad = rank_candidates(info, found, missing, prefer_bilingual=prefer_bi)
+                accepted.extend(good)
+                rejected.extend(bad)
+                if cfg.get("smart_search", True) and good and strong_match(info, good[0], threshold):
+                    yield good[0]
+            accepted.sort(key=lambda c: (c.score, c.downloads or 0), reverse=True)
+            seen = {pid for pid, _ in tried}
+            extra: list[Candidate] = []
+            for cand in accepted:
+                if cand.score < threshold:
+                    break
+                if cand.provider in seen:
+                    extra.append(cand)
+                else:
+                    seen.add(cand.provider)
+                    yield cand
+            yield from extra
+
+        for cand in candidates():
+            if len(tried) >= limit or not searching():
+                break
+            if (cand.provider, cand.uid) in tried:
+                continue
             provider = provider_instances.get(cand.provider)
             if provider is None or not provider.enabled or cand.provider in blocked_providers:
                 continue
+            tried.add((cand.provider, cand.uid))
             try:
-                dl: DownloadResult = provider.download(cand)
-                files = extract_subtitle_files(dl.filename, dl.data)
-                chosen = choose_best_file(
-                    files, is_tv=info.is_tv, season=info.season, episode=info.episode,
-                    language=cand.language, fmt_hint=cand.fmt,
-                )
-                fmt = chosen.fmt or subtitle_format_of(chosen.name) or cand.fmt or "srt"
-                data = validate_and_normalize(chosen.data, fmt, to_utf8=bool(cfg.get("convert_utf8", True)))
-                language = refine_language(cand.language, data)
+                dl = provider.download(cand)
+                fmt, data, language = self._prepare_subtitle(dl, cand, info, cfg)
                 with self._register_lock:
                     current = self.db.get_media(mid)
                     if not current or current["status"] != "searching" or self._stop.is_set():
@@ -1126,11 +1123,10 @@ class Engine:
                 self._log(
                     "info", "download",
                     f"已下载字幕：{name} → {os.path.basename(out_path)}（{lang_label(language)} · {provider.name} · 评分 {cand.score}）",
-                    f"发布名：{cand.release_name or cand.title}\n来源页面：{cand.page_url}\n媒体路径：{path}",
+                    f"已查字幕库：{' → '.join(searched)}\n发布名：{cand.release_name or cand.title}\n来源页面：{cand.page_url}\n媒体路径：{path}",
                 )
-                written = True
-                self._notify_fnos(out_path)
-                break
+                self._notify_fnos(out_path, cfg)
+                return
             except ProviderError as exc:
                 self.db.bump_usage(cand.provider, "failed")
                 attempt_errors.append(f"{provider.name}：{exc.message}")
@@ -1144,10 +1140,49 @@ class Engine:
                 attempt_errors.append(f"{provider.name}：{exc}")
                 self._log("warn", "download", f"下载处理异常：{exc}", f"{name} · 候选 {cand.release_name or cand.title}（{provider.name}）")
 
-        if written:
+        if not searching():
+            if self._stop.is_set():
+                update(status="pending", force=rec.get("force") or 0)
             return
-        best = top.public_dict()
-        best["provider_name"] = PROVIDER_SPEC_BY_ID.get(top.provider, {}).get("name", top.provider)
+        if len(errors) == len(enabled):
+            reason = "；".join(f"{e['name']}：{e['message']}" for e in errors[:3])
+            update(status="failed", error=f"字幕库搜索全部失败：{reason}",
+                attempts=int(rec.get("attempts") or 0) + 1, force=0, existing_subs_json=existing_json,
+            )
+            self._log("error", "search", f"搜索失败：{name}（{len(errors)} 个字幕库均出错）", reason)
+            return
+
+        err_note = f"（另有 {len(errors)} 个字幕库请求失败）" if errors else ""
+
+        if not accepted:
+            best_json = ""
+            if rejected:
+                top_rej = rejected[0]
+                best = self._enrich_candidate(top_rej)
+                best_json = json.dumps(best, ensure_ascii=False)
+                msg = f"{len(rejected)} 条字幕未匹配，{top_rej.reject_reason or '评分过低'}{err_note}"
+            else:
+                msg = f"已查 {len(searched)} 个字幕库，未找到字幕{err_note}"
+            transient = any(e["kind"] in ("network", "timeout") for e in errors)
+            update(status="failed" if transient else "not_found", score=None, provider="", error=msg,
+                best_candidate_json=best_json, attempts=int(rec["attempts"]) + 1 if transient else 0,
+                force=0, existing_subs_json=existing_json,
+            )
+            self._log("info", "search", f"未找到匹配字幕：{name}", msg)
+            return
+
+        top = accepted[0]
+        if top.score < threshold:
+            best = self._enrich_candidate(top)
+            msg = f"最佳匹配「{top.title or top.release_name}」评分 {top.score} 低于自动下载阈值 {threshold}{err_note}"
+            update(status="not_found", score=top.score, provider=top.provider, error=msg,
+                best_candidate_json=json.dumps(best, ensure_ascii=False), attempts=0, force=0,
+                existing_subs_json=existing_json,
+            )
+            self._log("info", "search", f"未自动下载：{name}（最高分 {top.score} < 阈值 {threshold}）", msg)
+            return
+
+        best = self._enrich_candidate(top)
         reason = attempt_errors[-1] if attempt_errors else "没有可用的下载来源"
         update(status="failed", score=top.score, provider=top.provider,
             error=f"字幕下载失败：{reason}", best_candidate_json=json.dumps(best, ensure_ascii=False),
@@ -1163,7 +1198,7 @@ class Engine:
 
     def _enrich_candidate(self, c: Candidate) -> dict[str, Any]:
         d = c.public_dict()
-        d["provider_name"] = self._server_provider_names().get(c.provider, c.provider)
+        d["provider_name"] = PROVIDER_SPEC_BY_ID.get(c.provider, {}).get("name", c.provider)
         d["language_label"] = d.get("language_label") or lang_label(c.language)
         d["lang_label"] = lang_label(c.language)
         return d
@@ -1184,13 +1219,13 @@ class Engine:
                 raise ValueError("媒体目录未授权")
             if not os.path.isfile(row["path"]):
                 raise ValueError("媒体文件不存在或已被移除")
-            info = build_media_info(row["path"])
             media_path = row["path"]
-            try:
-                self._enrich_media_aliases(info, cfg)
-            except Exception:
-                pass
+        if media_path and "title" not in params:
+            info = build_media_info(media_path)
+            if not info.title:
+                raise ValueError("未识别片名，请手动填写")
         else:
+            # 临时纠正片名/季集，目标路径始终从关联任务读取。
             title = str(params.get("title") or "").strip()
             if not title:
                 raise ValueError("请输入片名")
@@ -1211,10 +1246,10 @@ class Engine:
                 raise ValueError("季数或集数超出范围")
             info = media_from_query(title, year=year_i, is_tv=is_tv, season=season_i, episode=episode_i,
                                     alt_title=str(params.get("alt_title") or "").strip())
-            try:
-                self._enrich_media_aliases(info, cfg)
-            except Exception:
-                pass
+        try:
+            self._enrich_media_aliases(info, cfg)
+        except Exception:
+            pass
         languages = params.get("languages", cfg["languages"])
         if not isinstance(languages, list) or not languages or any(lang not in VALID_LANGS for lang in languages):
             raise ValueError("请选择字幕语言")
@@ -1228,20 +1263,9 @@ class Engine:
         errors: list[dict[str, str]] = []
         for pid in order:
             provider = provider_instances[pid]
-            if not provider.enabled:
-                continue
-            try:
-                found = provider.search(info, ctx)
-                self.db.bump_usage(pid, "searched")
-                all_candidates.extend(found)
-            except ProviderError as exc:
-                self.db.bump_usage(pid, "failed")
-                errors.append({"provider": pid, "name": provider.name, "message": exc.message, "kind": exc.kind})
-            except Exception as exc:
-                self.db.bump_usage(pid, "failed")
-                errors.append({"provider": pid, "name": provider.name, "message": f"内部错误：{exc}", "kind": "error"})
+            if provider.enabled:
+                all_candidates.extend(self._search_provider(provider, info, ctx, errors))
         accepted, rejected = rank_candidates(info, all_candidates, languages, prefer_bilingual=prefer_bi)
-        rejected_sorted = sorted(rejected, key=lambda c: c.score, reverse=True)
         search_id = uuid.uuid4().hex[:16]
         with self._manual_lock:
             now = time.time()
@@ -1252,7 +1276,7 @@ class Engine:
                 self._manual_cache.pop(oldest, None)
             self._manual_cache[search_id] = {
                 "ts": now,
-                "candidates": {c.uid: c for c in accepted + rejected_sorted[:30]},
+                "candidates": {c.uid: c for c in accepted + rejected[:20]},
                 "fingerprint": row["fingerprint"] if row else None,
                 "media_id": int(media_id) if media_id else None,
                 "media_path": media_path,
@@ -1275,7 +1299,7 @@ class Engine:
             "threshold": int(cfg.get("auto_threshold", 50)),
             "total": len(all_candidates),
             "candidates": [self._enrich_candidate(c) for c in accepted[:60]],
-            "rejected": [self._enrich_candidate(c) for c in rejected_sorted[:20]],
+            "rejected": [self._enrich_candidate(c) for c in rejected[:20]],
             "errors": errors,
         }
 
@@ -1324,18 +1348,9 @@ class Engine:
         season = info.season if info.season is not None else cand.season
         episode = info.episode if info.episode is not None else cand.episode
         try:
-            files = extract_subtitle_files(dl.filename, dl.data)
-            if info.is_tv and episode is None and len(files) > 1:
-                raise SubtitleError("压缩包内有多个字幕，请填写集数后重搜")
-            chosen = choose_best_file(
-                files, is_tv=info.is_tv, season=season, episode=episode,
-                language=cand.language, fmt_hint=cand.fmt,
-            )
-            fmt = chosen.fmt or subtitle_format_of(chosen.name) or cand.fmt or "srt"
-            data = validate_and_normalize(chosen.data, fmt, to_utf8=bool(cfg.get("convert_utf8", True)))
+            fmt, data, language = self._prepare_subtitle(dl, cand, info, cfg)
         except SubtitleError as exc:
             raise ValueError(str(exc)) from exc
-        language = refine_language(cand.language, data)
         target = media_path
         if not media_id:
             stem = _safe_title_for_filename(info.title)
@@ -1371,7 +1386,7 @@ class Engine:
             f"手动下载字幕：{info.title} → {os.path.basename(out_path)}（{lang_label(language)} · {provider.name} · 评分 {cand.score}）",
             f"发布名：{cand.release_name or cand.title}\n来源页面：{cand.page_url}",
         )
-        self._notify_fnos(out_path)
+        self._notify_fnos(out_path, cfg)
         return {
             "ok": True, "file_path": out_path, "language": language, "language_label": lang_label(language),
             "fmt": fmt, "provider": cand.provider, "provider_name": provider.name, "score": cand.score,

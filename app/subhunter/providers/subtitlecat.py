@@ -7,6 +7,7 @@ import time
 import urllib.parse
 from typing import Any
 
+from ..episodes import markers
 from ..httpclient import NetworkError
 from ..matcher import Candidate, title_similarity
 from ..parser import MediaInfo
@@ -71,17 +72,13 @@ class SubtitleCatProvider(Provider):
             if media.year and str(media.year) in label:
                 score += 10
             if media.is_tv and target_e is not None:
-                ep_tokens = set(re.findall(r"(?i)s(\d{1,2})[ ._-]?e(\d{1,3})", label))
-                parsed = {(int(a), int(b)) for a, b in ep_tokens}
-                if parsed:
-                    if (target_s, target_e) not in parsed:
+                marked = list(markers(label))
+                if any(m.episode is not None for m in marked):
+                    if not any(m.episode == target_e and m.season in (None, target_s) for m in marked):
                         continue
                     score += 40
-                elif re.search(r"(?i)season[ ._-]?\d+|complete|全集", label):
-                    if re.search(rf"(?i)season[ ._-]?0*{target_s}\b|s{target_s:02d}\b", label):
-                        score += 5
-                    else:
-                        continue
+                elif any(m.season == target_s for m in marked):
+                    score += 5
                 else:
                     continue
             scored.append((score, it))

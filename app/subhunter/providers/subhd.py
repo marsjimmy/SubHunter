@@ -1,7 +1,6 @@
 """SubHD 字幕库（支持邮箱+密码登录、Cookie，网页解析）。"""
 from __future__ import annotations
 
-import html
 import re
 import threading
 import time

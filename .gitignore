@@ -1,6 +1,7 @@
 # 构建产物与安装包
 dist/
 fnos/build/
+fnos/runtime*/
 *.fpk
 
 # 运行期数据与本地配置

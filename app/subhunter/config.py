@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 from typing import Any
+from urllib.parse import urlsplit
 
 from .db import Database
 from .parser import valid_naming_template
@@ -24,6 +25,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "languages": ["zh-Hans", "zh-Hant", "en"],
     "prefer_bilingual": True,
     "auto_threshold": 50,
+    "smart_search": True,
     "workers": 2,
     "max_attempts": 3,
     "naming": "lang",
@@ -43,8 +45,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "fnos_base_url": "http://127.0.0.1:8005",
     "fnos_username": "",
     "fnos_password": "",
-    "fnos_secret": "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh",
-    "fnos_api_key": "16CCEB3D-AB42-077D-36A1-F355324E4237",
+    "fnos_secret": "",
+    "fnos_api_key": "",
     "fnos_refresh_debounce_seconds": 15,
 }
 
@@ -176,6 +178,26 @@ SECRET_KEYS = {
     if field.get("secret")
 }
 MASK = "••••••••"
+FNOS_SIGNING_KEYS = ("fnos_secret", "fnos_api_key")
+FNOS_CONNECTION_KEYS = ("fnos_base_url", "fnos_username", "fnos_password", *FNOS_SIGNING_KEYS)
+PRIVATE_KEYS = ("tmdb_api_key", "fnos_password", *FNOS_SIGNING_KEYS)
+
+
+def fnos_url(value: str) -> str:
+    url = value.strip() or DEFAULT_SETTINGS["fnos_base_url"]
+    if "://" not in url:
+        url = "http://" + url
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise ValueError("请检查飞牛影视地址和端口") from None
+    if (parts.scheme not in ("http", "https") or not host or parts.username is not None
+            or port == 0 or parts.netloc.endswith(":") or len(url) > 300
+            or any(c in url for c in ("?", "#", "\\")) or not url.isascii()
+            or any(ord(c) <= 32 or ord(c) == 127 for c in url)):
+        raise ValueError("请填写有效的飞牛影视地址，如 http://127.0.0.1:8005")
+    return parts._replace(netloc=parts.netloc.lower(), path=parts.path.rstrip("/")).geturl()
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -220,7 +242,7 @@ def sanitize_settings(raw: dict[str, Any], base: dict[str, Any] | None = None) -
                     if p not in dirs and p != "/":
                         dirs.append(p)
         cfg["media_dirs"] = dirs[:50]
-    for key in ("watch_enabled", "scan_enabled", "scan_on_start", "prefer_bilingual", "overwrite_existing", "convert_utf8", "fnos_enabled"):
+    for key in ("watch_enabled", "scan_enabled", "scan_on_start", "smart_search", "prefer_bilingual", "overwrite_existing", "convert_utf8", "fnos_enabled"):
         if key in raw:
             cfg[key] = _as_bool(raw[key], bool(cfg.get(key)))
     for key, lo, hi in (
@@ -265,8 +287,8 @@ def sanitize_settings(raw: dict[str, Any], base: dict[str, Any] | None = None) -
         p = raw["manual_dir"].strip()
         cfg["manual_dir"] = p if p.startswith("/") and "\x00" not in p else ""
     if isinstance(raw.get("provider_order"), list):
-        order = list(dict.fromkeys(p for p in raw["provider_order"] if p in PROVIDER_IDS))
-        for p in PROVIDER_IDS:
+        order = list(dict.fromkeys(p for p in raw["provider_order"] if isinstance(p, str) and p in PROVIDER_IDS))
+        for p in DEFAULT_SETTINGS["provider_order"]:
             if p not in order:
                 order.append(p)
         cfg["provider_order"] = order
@@ -278,22 +300,19 @@ def sanitize_settings(raw: dict[str, Any], base: dict[str, Any] | None = None) -
             base = "https://" + base
         cfg["tmdb_api_base"] = base[:300] or "https://api.themoviedb.org/3"
     if isinstance(raw.get("fnos_base_url"), str):
-        base = raw["fnos_base_url"].strip().rstrip("/")
-        if base and not base.startswith(("http://", "https://")):
-            base = "http://" + base
-        cfg["fnos_base_url"] = (base or "http://127.0.0.1:8005")[:300]
+        value = raw["fnos_base_url"]
+        try:
+            cfg["fnos_base_url"] = fnos_url(value)
+        except ValueError:
+            # 旧地址错误时仍能进入设置页纠正，实际请求前须重新校验。
+            cfg["fnos_base_url"] = value
     if isinstance(raw.get("fnos_username"), str):
         cfg["fnos_username"] = raw["fnos_username"].strip()[:200]
     if isinstance(raw.get("fnos_password"), str):
         cfg["fnos_password"] = raw["fnos_password"][:400]
-    for key in ("fnos_secret", "fnos_api_key"):
+    for key in FNOS_SIGNING_KEYS:
         if isinstance(raw.get(key), str):
-            val = raw[key].strip()[:300]
-            if key == "fnos_secret" and not val:
-                val = DEFAULT_SETTINGS["fnos_secret"]
-            if key == "fnos_api_key" and not val:
-                val = DEFAULT_SETTINGS["fnos_api_key"]
-            cfg[key] = val
+            cfg[key] = raw[key].strip()[:300]
     return cfg
 
 
@@ -302,26 +321,48 @@ def load_settings(db: Database) -> dict[str, Any]:
     return sanitize_settings(stored if isinstance(stored, dict) else {})
 
 
+def merge_settings(current: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    """测试和保存共用凭据合并规则。服务地址变化时禁止沿用旧密码。"""
+    patch = dict(patch)
+    clear = patch.get("_clear") if isinstance(patch.get("_clear"), list) else []
+    if "fnos_base_url" in patch:
+        if not isinstance(patch["fnos_base_url"], str):
+            raise ValueError("请检查飞牛影视地址")
+        patch["fnos_base_url"] = fnos_url(patch["fnos_base_url"])
+    changed = patch.get("fnos_base_url", current["fnos_base_url"]) != current["fnos_base_url"]
+    for key in PRIVATE_KEYS:
+        value = patch.get(key)
+        if key in clear:
+            patch[key] = DEFAULT_SETTINGS[key]
+        elif not isinstance(value, str) or value.strip() in ("", MASK):
+            if changed and key == "fnos_password" and current[key]:
+                raise ValueError("飞牛影视地址已更改，请重新输入密码或清除已存密码")
+            if changed and key in FNOS_SIGNING_KEYS:
+                patch[key] = DEFAULT_SETTINGS[key]
+            else:
+                patch.pop(key, None)
+    if "fnos_password" in clear:
+        patch["fnos_enabled"] = False
+    if len(patch.get("fnos_password", "")) > 400:
+        raise ValueError("飞牛影视密码不能超过 400 个字符")
+    if any(len(patch.get(k, "")) > 300 for k in FNOS_SIGNING_KEYS):
+        raise ValueError("签名参数不能超过 300 个字符")
+    cfg = sanitize_settings(patch, current)
+    if any(k in patch for k in FNOS_SIGNING_KEYS) and bool(cfg["fnos_secret"]) != bool(cfg["fnos_api_key"]):
+        raise ValueError("请同时填写 Secret 和 API Key")
+    return cfg
+
+
 def save_settings(db: Database, patch: dict[str, Any]) -> dict[str, Any]:
     current = load_settings(db)
-    merged = dict(current)
-    merged.update(patch or {})
-    # 与字幕库密钥一致，只有显式清除才删除已保存的值。
-    if isinstance(patch.get("_clear"), list) and "tmdb_api_key" in patch["_clear"]:
-        merged["tmdb_api_key"] = ""
-    elif str(patch.get("tmdb_api_key") or "").strip() in ("", MASK):
-        merged["tmdb_api_key"] = current["tmdb_api_key"]
-    if isinstance(patch.get("_clear"), list) and "fnos_password" in patch["_clear"]:
-        merged["fnos_password"] = ""
-    elif str(patch.get("fnos_password") or "").strip() in ("", MASK):
-        merged["fnos_password"] = current["fnos_password"]
+    merged = {**current, **patch}
     if merged.get("naming") == "custom" and ("naming" in patch or "naming_template" in patch):
         template = str(merged.get("naming_template") or "").strip()
         if "{ext}" not in template:
             template += ".{ext}"
         if not template.removesuffix(".{ext}").strip() or not valid_naming_template(template):
             raise ValueError("命名模板无效，请检查变量和后缀，勿填写路径")
-    cfg = sanitize_settings(merged, current)
+    cfg = merge_settings(current, patch)
     db.set_setting(SETTINGS_KEY, cfg)
     return cfg
 
@@ -408,12 +449,10 @@ def public_provider_specs(db: Database) -> list[dict[str, Any]]:
     return out
 
 
-def public_settings(db: Database) -> dict[str, Any]:
-    cfg = load_settings(db)
-    if cfg["tmdb_api_key"]:
-        cfg["tmdb_api_key"] = MASK
-    if cfg.get("fnos_password"):
-        cfg["fnos_password"] = MASK
+def public_settings(db: Database | None = None) -> dict[str, Any]:
+    cfg = load_settings(db) if db is not None else default_settings()
+    for key in PRIVATE_KEYS:
+        cfg[key] = MASK if cfg[key] else ""
     return cfg
 
 

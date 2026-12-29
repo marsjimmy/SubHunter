@@ -21,7 +21,7 @@
   };
   const CAT_LABELS = {
     all: "全部", system: "系统", scan: "扫描", watch: "监控", search: "搜索", download: "下载",
-    provider: "字幕库", task: "任务", worker: "后台",
+    provider: "字幕库", task: "任务", worker: "后台", fnos: "飞牛影视",
   };
   const LANG_SHORT = {
     "zh-Hans": "简体中文", "zh-Hant": "繁体中文", "zh-Bi": "双语字幕", en: "英文", ja: "日文", ko: "韩文", other: "其他",
@@ -267,7 +267,7 @@
     const st = state.stats;
     if (!st) return;
     const v = $("#versionText");
-    if (v) v.textContent = `v${st.version || "1.0.8"}`;
+    if (v) v.textContent = `v${st.version || "1.0.9"}`;
     const badge = $("#navPendingBadge");
     const pending = (st.counts && st.counts.pending) || 0;
     if (pending > 0) {
@@ -828,6 +828,10 @@
     const data = state.tasks.data;
     let row = data && (data.items || []).find((x) => String(x.id) === String(id));
     closeModal();
+    state.manual = { ...state.manual, loading: false, form: {
+      title: row?.title || "", alt_title: row?.alt_title || "", year: row?.year ?? "",
+      is_tv: !!row?.is_tv, season: row?.season ?? "", episode: row?.episode ?? "",
+    }};
     state.manual.mediaId = Number(id);
     state.manual.mediaLabel = row ? (row.title || row.filename) : `任务 #${id}`;
     state.manual.mediaFile = row ? row.filename : "";
@@ -841,7 +845,7 @@
     } else {
       location.hash = "#manual";
     }
-    doManualSearch();
+    if (!row || row.title) doManualSearch(true);
   }
 
   // ------------------------------------------------------------------
@@ -853,11 +857,11 @@
     const allLangs = meta?.valid_languages || Object.keys(LANG_SHORT);
     const selected = m.languages || ((meta && meta.settings && meta.settings.languages) || ["zh-Hans", "zh-Hant", "en"]);
     m.languages = selected;
-    const locked = !!m.mediaId;
+    const linked = !!m.mediaId;
     const f = m.form;
-    const banner = locked ? `<div class="shared-box" style="margin:0 0 12px;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap">
-        <div><strong>关联任务：</strong>${esc(m.mediaLabel)} <span class="muted small">${esc(m.mediaFile || "")}</span></div>
-        <button class="btn btn-sm" type="button" data-action="manual-clear-media">按片名搜索</button>
+    const banner = linked ? `<div class="shared-box" style="margin:0 0 12px;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+        <div><strong>关联任务：</strong>${esc(m.mediaLabel)} <span class="muted small">${esc(m.mediaFile || "")}</span><div class="muted small">可临时修改片名和季集。字幕仍保存到原视频目录。</div></div>
+        <button class="btn btn-sm" type="button" data-action="manual-clear-media">取消关联</button>
       </div>` : "";
     root.innerHTML = `
       <div class="card search-form section">
@@ -865,20 +869,20 @@
           ${banner}
           <div class="form-row">
             <label class="field"><span class="lbl">片名 *</span>
-              <input type="text" data-mfield="title" placeholder="例如 流浪地球2" value="${esc(f.title)}" ${locked ? "disabled" : ""}></label>
+              <input type="text" data-mfield="title" placeholder="例如 流浪地球2" value="${esc(f.title)}"></label>
             <label class="field"><span class="lbl">别名或英文名</span>
-              <input type="text" data-mfield="alt_title" placeholder="例如 The Wandering Earth II" value="${esc(f.alt_title)}" ${locked ? "disabled" : ""}></label>
+              <input type="text" data-mfield="alt_title" placeholder="例如 The Wandering Earth II" value="${esc(f.alt_title)}"></label>
             <label class="field"><span class="lbl">年份（可选）</span>
-              <input type="number" data-mfield="year" min="1900" max="2100" placeholder="2023" value="${esc(f.year)}" ${locked ? "disabled" : ""}></label>
+              <input type="number" data-mfield="year" min="1900" max="2100" placeholder="2023" value="${esc(f.year)}"></label>
             <label class="field"><span class="lbl">类型</span>
-              <select data-mfield="is_tv" ${locked ? "disabled" : ""}>
+              <select data-mfield="is_tv">
                 <option value="0" ${!f.is_tv ? "selected" : ""}>电影</option>
                 <option value="1" ${f.is_tv ? "selected" : ""}>剧集</option>
               </select></label>
             <label class="field manual-tv ${f.is_tv ? "" : "hidden"}"><span class="lbl">季数</span>
-              <input type="number" data-mfield="season" min="0" max="99" placeholder="1" value="${esc(f.season)}" ${locked ? "disabled" : ""}></label>
+              <input type="number" data-mfield="season" min="0" max="99" placeholder="1" value="${esc(f.season)}"></label>
             <label class="field manual-tv ${f.is_tv ? "" : "hidden"}"><span class="lbl">集数</span>
-              <input type="number" data-mfield="episode" min="0" max="9999" placeholder="1" value="${esc(f.episode)}" ${locked ? "disabled" : ""}></label>
+              <input type="number" data-mfield="episode" min="0" max="9999" placeholder="1" value="${esc(f.episode)}"></label>
           </div>
           <div style="margin-top:13px">
             <div class="lbl" style="font-size:12.5px;color:var(--text-2);font-weight:600;margin-bottom:6px">搜索语言</div>
@@ -887,7 +891,7 @@
             </div>
           </div>
           <div style="margin-top:14px;display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn btn-primary" type="submit" id="manualSubmitBtn">${m.loading ? "搜索中…" : "搜索字幕"}</button>
+            <button class="btn btn-primary" type="submit" id="manualSubmitBtn" ${m.loading ? "disabled" : ""}>${m.loading ? "搜索中…" : "搜索字幕"}</button>
             <button class="btn" type="button" data-action="manual-reset">重置</button>
           </div>
         </form>
@@ -899,16 +903,10 @@
     if (!detail || typeof detail !== "object") return "";
     const labelMap = {
       title: "片名", year: "年份", group: "制作组", resolution: "分辨率", source: "片源",
-      language: "语言", bilingual: "双语", popularity: "热度",
+      language: "语言", episode: "季集", popularity: "热度",
     };
-    const parts = [];
-    Object.keys(detail).forEach((k) => {
-      if (k === "raw") return;
-      const v = detail[k];
-      if (typeof v === "number") parts.push(`${labelMap[k] || k} ${v}`);
-      else if (typeof v === "string" || typeof v === "boolean") parts.push(`${labelMap[k] || k} ${v}`);
-    });
-    return parts.join(" · ");
+    return Object.keys(labelMap).filter((k) => typeof detail[k] === "number")
+      .map((k) => `${labelMap[k]} ${detail[k]}`).join(" · ");
   }
 
   function candidateCardHtml(c, rejected) {
@@ -971,7 +969,7 @@
       </div>`;
   }
 
-  async function doManualSearch() {
+  async function doManualSearch(useDetected = false) {
     const m = state.manual;
     if (m.loading) return;
     const langEls = $$(".m-lang");
@@ -981,9 +979,8 @@
     if (!langs.length) { toast("请选择字幕语言", "warn"); return; }
     m.languages = langs;
     const payload = { languages: langs };
-    if (m.mediaId) {
-      payload.media_id = m.mediaId;
-    } else {
+    if (m.mediaId) payload.media_id = m.mediaId;
+    if (!m.mediaId || !useDetected) {
       const f = m.form;
       if (!f.title.trim() && !f.alt_title.trim()) { toast("请输入片名", "warn"); return; }
       payload.title = f.title.trim() || f.alt_title.trim();
@@ -1013,7 +1010,7 @@
       m.error = err.message;
     } finally {
       m.loading = false;
-      if (state.view === "manual") {
+      if (state.manual === m && state.view === "manual") {
         const btn = $("#manualSubmitBtn");
         if (btn) { btn.disabled = false; btn.textContent = "搜索字幕"; }
         const host = $("#manualResult");
@@ -1241,12 +1238,16 @@
   // ------------------------------------------------------------------
   // 设置
   // ------------------------------------------------------------------
+  function newSettingsDraft(cfg) {
+    return { ...cfg, tmdb_api_key: "", fnos_password: "", fnos_secret: "", fnos_api_key: "" };
+  }
+
   async function loadSettingsData() {
     state.settingsLoading = true;
     try {
       const data = await api("GET", "/api/settings");
       state.settingsMeta = data;
-      state.settingsDraft = { ...data.settings, tmdb_api_key: "", fnos_password: "" };
+      state.settingsDraft = newSettingsDraft(data.settings);
       const paths = (state.settingsDraft.media_dirs || []).slice();
       if (state.settingsDraft.manual_dir) paths.push(state.settingsDraft.manual_dir);
       await refreshDirChecks(paths);
@@ -1352,7 +1353,7 @@
           <legend>搜索与下载</legend>
           <div class="set-rows">
             <div class="set-item">
-              <div class="si-text"><div class="si-title">字幕语言</div><div class="si-desc">每次自动下载一个最佳匹配，优先查找缺少的语言。</div></div>
+              <div class="si-text"><div class="si-title">字幕语言</div><div class="si-desc">按所选语言查找缺失字幕，每次下载一份。</div></div>
             </div>
             <div class="lang-checks" style="padding:2px 0 4px">
               ${langs.map((l) => `<label class="chk"><input type="checkbox" data-lang-check value="${l}" ${(d.languages || []).includes(l) ? "checked" : ""}><span>${esc(langLabel(l))}</span></label>`).join("")}
@@ -1360,10 +1361,16 @@
             ${switchItem("prefer_bilingual", "优先双语字幕", "匹配时为双语字幕加分。")}
             <div class="tmdb-settings">
               <div class="lbl">用 TMDB 补全中英文片名（可选）</div>
-              <input type="password" aria-label="TMDB 密钥" data-setting="tmdb_api_key" value="${esc(d.tmdb_api_key || "")}" placeholder="${meta.settings.tmdb_api_key ? "已设置，留空保留原值" : "v3 API Key 或 v4 访问令牌"}" autocomplete="off">
+              <input type="password" aria-label="TMDB 密钥" data-setting="tmdb_api_key" value="${esc(d.tmdb_api_key || "")}" placeholder="${meta.settings.tmdb_api_key ? "已保存，留空不变" : "v3 API Key 或 v4 访问令牌"}" autocomplete="off">
               <input type="text" aria-label="TMDB 接口地址" data-setting="tmdb_api_base" value="${esc(d.tmdb_api_base || "")}" placeholder="https://api.themoviedb.org/3">
               ${meta.settings.tmdb_api_key ? `<label class="chk"><input type="checkbox" data-setting="clearTmdb" ${d.clearTmdb ? "checked" : ""}>保存时清除密钥</label>` : ""}
             </div>
+            ${switchItem("smart_search", "高分优先下载", "首选语言、片名和年份或季集匹配时，满 75 分且达到最低分就下载。失败换库。")}
+            <details class="provider-order">
+              <summary>字幕库搜索顺序</summary>
+              <p class="si-desc">自动搜索只查支持所选语言的库。关闭高分优先后查完再选。手动搜索会查所有已配置并启用的库。</p>
+              <ol id="providerOrder">${providerOrderRows()}</ol>
+            </details>
             ${numItem("auto_threshold", "最低匹配分（0–100）", "低于此分数的字幕需手动下载。", 0, 100)}
             ${numItem("workers", "并发任务数", "遇到限流时可调低。", 1, 6)}
             ${numItem("max_attempts", "最多尝试次数", "包含首次尝试。达到上限后需手动重试。", 1, 8)}
@@ -1400,25 +1407,37 @@
         <fieldset class="block">
           <legend>飞牛影视联动</legend>
           <div class="set-rows">
-            ${switchItem("fnos_enabled", "自动补字幕并通知飞牛影视刷新", "字幕后写入媒体同目录（飞牛影视可识别的外挂字幕），并调用飞牛影视接口刷新对应媒体库目录。")}
+            ${switchItem("fnos_enabled", "下载后刷新媒体库", "字幕保存后，通知飞牛影视刷新所在目录。")}
             <div class="set-item">
-              <div class="si-text"><div class="si-title">飞牛影视服务地址</div><div class="si-desc">本机默认 http://127.0.0.1:8005，一般无需修改。</div></div>
+              <div class="si-text"><div class="si-title">飞牛影视服务地址</div><div class="si-desc">本机安装可用默认地址。</div></div>
               <div class="si-ctrl wide"><input type="text" data-setting="fnos_base_url" value="${esc(d.fnos_base_url || "")}" placeholder="http://127.0.0.1:8005"></div>
             </div>
             <div class="set-item">
-              <div class="si-text"><div class="si-title">影视管理员账号</div><div class="si-desc">飞牛影视自己的管理员用户名（不是 NAS 登录账号）。</div></div>
+              <div class="si-text"><div class="si-title">影视管理员账号</div><div class="si-desc">使用飞牛影视的管理员账号。</div></div>
               <div class="si-ctrl wide"><input type="text" data-setting="fnos_username" value="${esc(d.fnos_username || "")}" placeholder="飞牛影视管理员用户名" autocomplete="off"></div>
             </div>
             <div class="set-item">
-              <div class="si-text"><div class="si-title">影视管理员密码</div><div class="si-desc">仅保存在本机数据库，用于登录飞牛影视触发刷新。</div></div>
-              <div class="si-ctrl wide"><input type="password" data-setting="fnos_password" value="${esc(d.fnos_password || "")}" placeholder="${meta.settings.fnos_password ? "已设置，留空保留原值" : "飞牛影视管理员密码"}" autocomplete="new-password"></div>
+              <div class="si-text"><div class="si-title">影视管理员密码</div><div class="si-desc">密码保存在本机，更改地址后需重新输入。</div></div>
+              <div class="si-ctrl wide"><input type="password" data-setting="fnos_password" value="${esc(d.fnos_password || "")}" placeholder="${meta.settings.fnos_password ? "已保存，留空不变" : "飞牛影视管理员密码"}" autocomplete="new-password"></div>
             </div>
-            ${numItem("fnos_refresh_debounce_seconds", "刷新合并等待（秒）", "连续下载多集字幕时合并为一次刷新，设为 0 立即刷新。", 0, 600)}
+            ${meta.settings.fnos_password ? `<label class="chk"><input type="checkbox" data-setting="fnos_clear_password" ${d.fnos_clear_password ? "checked" : ""}>保存时清除密码并停用联动</label>` : ""}
+            <details class="provider-order">
+              <summary>签名参数（可选）</summary>
+              <p class="si-desc">仅在影视服务要求签名时填写。更改服务地址会清除原签名参数。</p>
+              ${[["fnos_secret", "Secret"], ["fnos_api_key", "API Key"]].map(([key, label]) => `
+                <label class="set-item">
+                  <span class="si-title">${label}</span>
+                  <span class="si-ctrl wide"><input type="password" data-setting="${key}" maxlength="300"
+                    value="${esc(d[key] || "")}" placeholder="${meta.settings[key] ? "已保存，留空不变" : label}" autocomplete="new-password"></span>
+                </label>`).join("")}
+              ${(meta.settings.fnos_secret || meta.settings.fnos_api_key) ? `<label class="chk"><input type="checkbox" data-setting="fnos_clear_signing" ${d.fnos_clear_signing ? "checked" : ""}>保存时清除签名参数</label>` : ""}
+            </details>
+            ${numItem("fnos_refresh_debounce_seconds", "合并刷新（秒）", "从首次下载开始计时。设为 0 立即刷新。", 0, 600)}
             <div class="set-item">
-              <div class="si-text"><div class="si-desc">可直接测试当前填写的账号，无需先保存；会列出飞牛影视中的媒体库及目录。</div></div>
+              <div class="si-text"><div class="si-desc">测试可查看媒体库和目录，无需保存。</div></div>
               <div class="si-ctrl" style="width:auto"><button class="btn btn-sm" type="button" data-action="settings-fnos-test">测试连接</button></div>
             </div>
-            <div id="fnosTestResult" class="muted small" style="white-space:pre-wrap"></div>
+            <div id="fnosTestResult" role="status" class="muted small"></div>
           </div>
         </fieldset>
 
@@ -1449,65 +1468,122 @@
     // 更新媒体目录列表时如仅目录变化，重绘即可
   }
 
-  function readSettingsInputs() {
+  function providerOrderRows() {
+    const names = new Map(state.settingsMeta.provider_order.map((p) => [p.id, p.name]));
+    return state.settingsDraft.provider_order.map((pid, i, order) => {
+      const label = esc(names.get(pid) || pid);
+      const move = (step, text, disabled) => `<button type="button" class="btn btn-sm"
+          data-action="move-provider" data-index="${i}" data-step="${step}"
+          aria-label="${text}${label}" ${disabled ? "disabled" : ""}>${text}</button>`;
+      return `<li><div><span>${label}</span>${move(-1, "上移", !i)}${move(1, "下移", i === order.length - 1)}</div></li>`;
+    }).join("");
+  }
+
+  function markSettingsChanged() {
+    const hint = $("#settingsDirtyHint");
+    if (hint) hint.textContent = "有未保存的修改";
+  }
+
+  function readSetting(el) {
+    const key = el.dataset.setting;
     const d = state.settingsDraft;
-    if (!d) return;
-    $$("[data-setting]").forEach((el) => {
+    if (el.type === "checkbox") d[key] = el.checked;
+    else if (el.type === "number") d[key] = Number(el.value);
+    else if (key === "exclude_keywords") d[key] = el.value.split(/[,\n，]+/).map((s) => s.trim()).filter(Boolean);
+    else d[key] = el.value;
+  }
+
+  function updateSetting(el) {
+    if (!state.settingsDraft) return;
+    if (el.dataset.langCheck !== undefined) {
+      state.settingsDraft.languages = $$("[data-lang-check]:checked").map((x) => x.value);
+    } else if (el.dataset.setting !== undefined) {
+      readSetting(el);
       const key = el.dataset.setting;
-      if (el.type === "checkbox") d[key] = el.checked;
-      else if (el.type === "number") d[key] = el.value === "" ? 0 : Number(el.value);
-      else if (key === "exclude_keywords") d[key] = el.value.split(/[,\n，]+/).map((s) => s.trim()).filter(Boolean);
-      else d[key] = el.value;
-    });
-    d.languages = $$("[data-lang-check]:checked").map((el) => el.value);
+      if (key === "naming") $("#tplRow").hidden = el.value !== "custom";
+      if (key.startsWith("fnos_")) {
+        const box = $("#fnosTestResult");
+        delete box.dataset.testing;
+        box.textContent = "";
+      }
+    } else return;
+    markSettingsChanged();
+  }
+
+  function readSettingsInputs() {
+    $$("[data-setting]").forEach(readSetting);
+    state.settingsDraft.languages = $$("[data-lang-check]:checked").map((el) => el.value);
+  }
+
+  function settingsPayload(testOnly = false) {
+    readSettingsInputs();
+    const d = deepCopy(state.settingsDraft);
+    const clear = [];
+    if (d.fnos_clear_password) {
+      if (d.fnos_password) throw new Error("请取消清除密码，或留空密码框");
+      clear.push("fnos_password");
+    }
+    const signing = {};
+    for (const key of ["fnos_secret", "fnos_api_key"]) {
+      const value = (d[key] || "").trim();
+      if (d.fnos_clear_signing && value) throw new Error("请取消清除签名参数，或留空两个输入框");
+      if (d.fnos_clear_signing) clear.push(key);
+      if (value) signing[key] = value;
+      delete d[key];
+    }
+    delete d.fnos_clear_signing;
+    if (testOnly) {
+      const { fnos_base_url, fnos_username, fnos_password } = d;
+      return { fnos_base_url, fnos_username, fnos_password, ...signing, _clear: clear };
+    }
+    if (!d.languages.length) throw new Error("请至少选择一种字幕语言");
+    if (d.clearTmdb && d.tmdb_api_key.trim()) throw new Error("请取消清除密钥，或留空密钥框");
+    if (d.clearTmdb) clear.push("tmdb_api_key");
+    delete d.clearTmdb;
+    delete d.fnos_clear_password;
+    return { ...d, ...signing, _clear: clear };
   }
 
   async function testFnosConnection() {
-    readSettingsInputs();
-    const d = state.settingsDraft || {};
     const box = $("#fnosTestResult");
     const btn = $('[data-action="settings-fnos-test"]');
-    if (box) { box.textContent = "正在测试连接…"; box.style.color = ""; }
-    if (btn) btn.disabled = true;
+    box.textContent = "正在连接…";
+    box.dataset.testing = "1";
+    box.style.color = "";
+    btn.disabled = true;
     try {
-      const payload = {};
-      ["fnos_base_url", "fnos_username", "fnos_password", "fnos_secret", "fnos_api_key"].forEach((k) => { payload[k] = d[k] ?? ""; });
-      const data = await api("POST", "/api/fnos/test", payload);
-      const res = data.result || {};
-      let text = res.message || (res.ok ? "连接成功" : "连接失败");
-      if (res.ok && Array.isArray(res.libraries) && res.libraries.length) {
-        text += "\n" + res.libraries.map((lib) => `${lib.name}：${(lib.dirs || []).join("、") || "无目录"}`).join("\n");
-      }
-      if (box) { box.textContent = text; box.style.color = res.ok ? "var(--green, #16a34a)" : "var(--red, #dc2626)"; }
-      toast(res.message || (res.ok ? "连接成功" : "连接失败"), res.ok ? "ok" : "warn");
+      const { result } = await api("POST", "/api/fnos/test", settingsPayload(true));
+      if (!box.dataset.testing) return;
+      const libs = result.libraries || [];
+      if (!result.ok) throw new Error(result.message || "连接失败");
+      box.textContent = [`连接成功，共 ${libs.length} 个媒体库`,
+        ...libs.map((lib) => `${lib.name}　${(lib.dirs || []).join("、") || "无目录"}`)].join("\n");
+      box.style.color = "var(--green, #16a34a)";
     } catch (err) {
-      if (box) { box.textContent = err.message; box.style.color = "var(--red, #dc2626)"; }
-      toast(err.message, "err");
+      if (box.dataset.testing) {
+        box.textContent = err.message;
+        box.style.color = "var(--red, #dc2626)";
+      }
     } finally {
-      if (btn) btn.disabled = false;
+      delete box.dataset.testing;
+      btn.disabled = false;
     }
   }
 
   async function saveSettings() {
-    readSettingsInputs();
-    const d = deepCopy(state.settingsDraft);
-    if (!d.languages.length) { toast("请至少选择一种字幕语言", "warn"); return; }
-    if (d.clearTmdb && d.tmdb_api_key.trim()) { toast("请取消清除密钥，或留空密钥输入框", "warn"); return; }
-    if (d.clearTmdb) d._clear = ["tmdb_api_key"];
-    delete d.clearTmdb;
     const invalid = $("[data-setting]:invalid");
     if (invalid) { invalid.reportValidity(); return; }
     const btn = $('[data-action="settings-save"]');
     if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
     try {
-      const data = await api("PUT", "/api/settings", d);
-      state.settingsDraft = { ...data.settings, tmdb_api_key: "", fnos_password: "" };
+      const data = await api("PUT", "/api/settings", settingsPayload());
+      state.settingsDraft = newSettingsDraft(data.settings);
       state.settingsMeta.settings = data.settings;
       state.manual.languages = data.settings.languages.slice();
       state.dirChecks = {};
       if (data.scan && data.scan.started) toast("设置已保存，" + (data.scan.message || "已开始扫描"), "ok");
       else toast("设置已保存", "ok");
-      await loadSettingsData();
+      await refreshDirChecks([...data.settings.media_dirs, data.settings.manual_dir]);
       await refreshStats();
       if (state.view === "settings") renderView();
     } catch (err) {
@@ -1729,12 +1805,12 @@
         case "task-detail-search": taskToManualSearch(id); break;
         // 手动搜索
         case "manual-clear-media":
-          state.manual.mediaId = null; state.manual.mediaLabel = ""; state.manual.mediaFile = "";
+          state.manual = { ...state.manual, mediaId: null, mediaLabel: "", mediaFile: "", loading: false };
           state.manual.result = null; state.manual.error = "";
           renderView();
           break;
         case "manual-reset":
-          state.manual.mediaId = null; state.manual.mediaLabel = ""; state.manual.mediaFile = "";
+          state.manual = { ...state.manual, mediaId: null, mediaLabel: "", mediaFile: "", loading: false };
           state.manual.form = { title: "", alt_title: "", year: "", is_tv: false, season: "", episode: "" };
           state.manual.result = null; state.manual.error = ""; state.manual.downloaded = {};
           renderView();
@@ -1764,6 +1840,15 @@
           state.settingsDraft.manual_dir = "";
           renderView();
           break;
+        case "move-provider": {
+          const list = state.settingsDraft.provider_order;
+          const i = Number(el.dataset.index), j = i + Number(el.dataset.step);
+          if (j < 0 || j >= list.length) break;
+          [list[i], list[j]] = [list[j], list[i]];
+          $("#providerOrder").innerHTML = providerOrderRows();
+          markSettingsChanged();
+          break;
+        }
         case "settings-save": saveSettings(); break;
         case "settings-fnos-test": testFnosConnection(); break;
         case "settings-reset":
@@ -1832,21 +1917,7 @@
         state.manual.form[key] = t.value;
         return;
       }
-      if (t.dataset.setting !== undefined && state.settingsDraft) {
-        const key = t.dataset.setting;
-        if (t.type === "checkbox") state.settingsDraft[key] = t.checked;
-        else if (t.type === "number") state.settingsDraft[key] = t.value === "" ? 0 : Number(t.value);
-        else if (key === "exclude_keywords") state.settingsDraft[key] = t.value.split(/[,\n，]+/).map((s) => s.trim()).filter(Boolean);
-        else state.settingsDraft[key] = t.value;
-        const hint = $("#settingsDirtyHint");
-        if (hint) hint.textContent = "有未保存的修改";
-        return;
-      }
-      if (t.type === "checkbox" && t.dataset.langCheck !== undefined && state.settingsDraft) {
-        state.settingsDraft.languages = $$("[data-lang-check]:checked").map((el) => el.value);
-        const hint = $("#settingsDirtyHint");
-        if (hint) hint.textContent = "有未保存的修改";
-      }
+      updateSetting(t);
     });
 
     document.addEventListener("change", (e) => {
@@ -1862,29 +1933,13 @@
         $$(".manual-tv").forEach((el) => el.classList.toggle("hidden", !state.manual.form.is_tv));
         return;
       }
-      if (t.dataset.setting !== undefined && state.settingsDraft) {
-        const key = t.dataset.setting;
-        if (t.type === "checkbox") state.settingsDraft[key] = t.checked;
-        else if (t.type === "number") state.settingsDraft[key] = t.value === "" ? 0 : Number(t.value);
-        else if (key === "exclude_keywords") state.settingsDraft[key] = t.value.split(/[,\n，]+/).map((s) => s.trim()).filter(Boolean);
-        else state.settingsDraft[key] = t.value;
-        if (key === "naming") {
-          const row = $("#tplRow");
-          if (row) row.hidden = t.value !== "custom";
-        }
-        const hint = $("#settingsDirtyHint");
-        if (hint) hint.textContent = "有未保存的修改";
-        return;
-      }
-      if (t.type === "checkbox" && t.dataset.langCheck !== undefined && state.settingsDraft) {
-        state.settingsDraft.languages = $$("[data-lang-check]:checked").map((el) => el.value);
-      }
+      updateSetting(t);
     });
 
     document.addEventListener("submit", (e) => {
       if (e.target && e.target.id === "manualForm") {
         e.preventDefault();
-        if (state.manual && !state.manual.mediaId) {
+        if (state.manual) {
           readManualFormFromDom();
         }
         doManualSearch();

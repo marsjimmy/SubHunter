@@ -8,16 +8,10 @@ from typing import Any
 
 from ..httpclient import NetworkError
 from ..matcher import Candidate, title_similarity
+from ..episodes import ORDINALS, markers
 from ..parser import MediaInfo
 from ..util import clean_text, normalize_lang
 from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
-
-_ORDINALS = {
-    1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth", 6: "sixth", 7: "seventh",
-    8: "eighth", 9: "ninth", 10: "tenth", 11: "eleventh", 12: "twelfth", 13: "thirteenth",
-    14: "fourteenth", 15: "fifteenth", 16: "sixteenth", 17: "seventeenth", 18: "eighteenth",
-    19: "nineteenth", 20: "twentieth",
-}
 
 _SLUG_LANG_MAP = {
     "chinese-bg-code": "zh-Hans",
@@ -71,8 +65,7 @@ class Subf2mProvider(Provider):
             if ym:
                 year = int(ym.group(1))
                 label = label[: ym.start()].strip()
-            slug = href[len("/subtitles/"):].strip("/")
-            entries.append({"slug": slug, "path": href, "title": label, "year": year})
+            entries.append({"path": href, "title": label, "year": year})
         return entries
 
     def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
@@ -82,28 +75,21 @@ class Subf2mProvider(Provider):
             return []
         if media.is_tv:
             season = media.season if media.season is not None else 1
-            ordinal = _ORDINALS.get(season, f"Season {season}")
-            for t in base_titles[:4]:
-                queries.append(f"{t} {ordinal} season")
-            if season > 20:
-                queries.append(f"{base_titles[0]} Season {season}")
+            label = f"{ORDINALS[season]} season" if season in ORDINALS else f"Season {season}"
+            queries.extend(f"{t} {label}" for t in base_titles)
         else:
-            for t in base_titles[:4]:
-                queries.append(t)
+            queries.extend(base_titles)
 
         for query in queries:
             try:
                 entries = self._search_entries(query)
-            except ProviderError:
-                raise
             except NetworkError as exc:
                 raise ProviderError(str(exc), kind="network", retryable=True) from exc
             if not entries:
                 continue
-            best = self._pick_entry(entries, media)
-            if not best:
+            target_entry = self._pick_entry(entries, media)
+            if not target_entry:
                 continue
-            target_slug, target_entry = best
             # 抓取影片/季页面
             try:
                 page = self.ensure_ok(self.get(target_entry["path"]), "Subf2m 获取字幕列表")
@@ -114,16 +100,16 @@ class Subf2mProvider(Provider):
                 return found
         return []
 
-    def _pick_entry(self, entries: list[dict[str, Any]], media: MediaInfo) -> tuple[str, dict[str, Any]] | None:
+    def _pick_entry(self, entries: list[dict[str, Any]], media: MediaInfo) -> dict[str, Any] | None:
         titles = media.search_titles(prefer="latin") or media.search_titles()
         scored: list[tuple[float, dict[str, Any]]] = []
         season = media.season if media.season is not None else 1
-        ordinal = _ORDINALS.get(season, f"season {season}")
         for entry in entries:
             et = entry["title"]
-            # 去掉 “ - First Season” / “ Season 1” 等后缀再比较片名
-            core = re.sub(r"(?i)\s*[-–:]\s*(?:the\s+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|\d+(?:st|nd|rd|th)?|twentieth)\s+season\b.*$", "", et).strip()
-            core = re.sub(r"(?i)\s*[-–:]\s*season\s*\d+.*$", "", core).strip()
+            mark = next((m for m in markers(et) if m.season is not None), None)
+            if mark and (not media.is_tv or mark.season != season):
+                continue
+            core = et[:mark.start].rstrip(" ._–-:") if mark else et
             sim = max((title_similarity(t, core) for t in titles), default=0.0)
             if sim < 0.62:
                 continue
@@ -133,27 +119,19 @@ class Subf2mProvider(Provider):
                     diff = abs(entry["year"] - media.year)
                     if diff == 0:
                         score += 15
-                    elif diff > 2 and media.is_tv:
-                        score -= 20
+                    elif diff > 2 and not media.is_tv:
+                        continue
             if media.is_tv:
-                et_low = et.lower()
-                if re.search(rf"\b(?:{ordinal})\s+season\b|\bseason\s*{season}\b|\bs{season:02d}\b", et_low):
+                if mark:
                     score += 60
-                else:
-                    # 季数不匹配的条目直接跳过
-                    if re.search(r"\bseason\b", et_low):
-                        continue
-                    if re.search(r"episode\s*\d+", et_low):
-                        # 单集条目：保留但低优先（其字幕列表只包含该集）
-                        score -= 15
-                    if re.search(r"(?i)movie|best moments|minisodes|no half measures|parody", et_low):
-                        continue
+                elif re.search(r"(?i)\bseason\b|movie|best moments|minisodes|no half measures|parody", et):
+                    continue
+                elif re.search(r"(?i)episode\s*\d+", et):
+                    score -= 15
             scored.append((score, entry))
         if not scored:
             return None
-        scored.sort(key=lambda x: x[0], reverse=True)
-        best = scored[0][1]
-        return best["slug"], best
+        return max(scored, key=lambda x: x[0])[1]
 
     def _parse_items(self, html_text: str, entry: dict[str, Any], media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
         # 按 <li class='item 分割每个字幕项
@@ -203,6 +181,7 @@ class Subf2mProvider(Provider):
                 provider=self.id,
                 uid=f"subf2m:{sub_id}",
                 title=entry["title"],
+                year=entry.get("year"),
                 release_name=releases[0] if releases else "",
                 release_names=releases[:12],
                 language=language,

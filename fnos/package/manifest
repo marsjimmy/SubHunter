@@ -1,8 +1,8 @@
 appname                    = SubHunter
-version                    = 1.0.8
+version                    = 1.0.9
 display_name               = 字幕猎手
 desc                       = 自动为视频和 .strm 文件搜索、匹配和下载字幕。支持 7 个字幕库、实时监控和定时扫描。
-changelog                  = 1.0.8 优化媒体文件名识别与字幕库别名回退，修复飞牛影视认证重试与英文标题误匹配问题。
+changelog                  = 1.0.9 优化季集识别和字幕库搜索顺序，支持手动纠正片名，合并飞牛影视目录刷新。
 source                     = thirdparty
 platform                   = x86
 maintainer                 = SubHunter

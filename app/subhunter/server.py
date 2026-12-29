@@ -17,16 +17,15 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from . import APP_ID, APP_NAME, __version__
 from . import gateway
 from .config import (
-    MASK,
+    FNOS_CONNECTION_KEYS,
     PROVIDER_SPEC_BY_ID,
     PROVIDER_SPECS,
     VALID_LANGS,
-    default_settings,
     language_options,
     load_settings,
     public_provider_specs,
     public_settings,
-    sanitize_settings,
+    merge_settings,
     save_provider_config,
     save_settings,
 )
@@ -371,7 +370,7 @@ class Handler(BaseHTTPRequestHandler):
             roots, source, note = gateway.allowed_roots()
             self._ok({
                 "settings": cfg,
-                "defaults": default_settings(),
+                "defaults": public_settings(),
                 "language_options": language_options(),
                 "fs_roots": roots,
                 "fs_source": source,
@@ -401,7 +400,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError(f"未授权目录 {raw_dir}。请在飞牛「应用设置 → 文件夹授权」中添加。")
             old = load_settings(eng.db)
             new_cfg = save_settings(eng.db, body)
-            eng.apply_settings()
+            eng.apply_settings(previous=old)
             eng._log("info", "system", "已更新应用设置")
             dirs_changed = set(new_cfg.get("media_dirs") or []) != set(old.get("media_dirs") or [])
             scan = None
@@ -412,14 +411,8 @@ class Handler(BaseHTTPRequestHandler):
 
         # --- 飞牛影视联动测试 ---
         if path == "/api/fnos/test" and method == "POST":
-            current = load_settings(eng.db)
-            draft = dict(current)
-            for key in ("fnos_base_url", "fnos_username", "fnos_password", "fnos_secret", "fnos_api_key"):
-                if key in body and isinstance(body[key], str):
-                    if key == "fnos_password" and body[key].strip() in ("", MASK):
-                        continue
-                    draft[key] = body[key]
-            cfg = sanitize_settings(draft, current)
+            draft = {k: body[k] for k in (*FNOS_CONNECTION_KEYS, "_clear") if k in body}
+            cfg = merge_settings(load_settings(eng.db), draft)
             result = eng.fnos_link.test_connection(cfg)
             self._ok({"result": result})
             return

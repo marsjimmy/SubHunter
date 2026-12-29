@@ -8,7 +8,7 @@ from typing import Any
 
 from ..httpclient import NetworkError
 from ..matcher import Candidate, title_similarity
-from ..parser import MediaInfo
+from ..parser import MediaInfo, has_cjk
 from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
 
 _BLOCK_HINTS = ("网站访问认证", "访问认证", "yunsuo", "安全验证", "人机验证", "请开启javascript", "cloudflare", "captcha")
@@ -142,7 +142,7 @@ class ZimukuProvider(Provider):
         # 结构 1：新版卡片 <a href="/detail/xxx.html" ...>标题</a>
         for m in re.finditer(r'<a[^>]+href="((?:https?://[^"/]+)?/detail/[^"#?]+\.html)"[^>]*>(.*?)</a>', text, re.S | re.I):
             href, label = m.group(1), html_lib.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
-            if not label or len(label) < 2:
+            if not label or (len(label) < 2 and not has_cjk(label)):
                 continue
             if href in seen:
                 continue
@@ -192,8 +192,6 @@ class ZimukuProvider(Provider):
             start = max(0, m.start() - 900)
             end = min(len(text), m.end() + 500)
             block = text[start:end]
-            # 若当前链接之后 1200 字符内还有下一个下载链接，截断避免串项
-            next_pos = text.find(href, m.end())
             language, lang_label = self._detect_lang(block)
             fmt = "srt"
             if re.search(r"\.ass|>ass<|ass\.png|ass\.gif|/ass\.", block, re.I):

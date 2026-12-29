@@ -4,15 +4,14 @@ from __future__ import annotations
 import re
 import threading
 import time
-import urllib.parse
 from typing import Any
 
 from .. import __version__
 from ..httpclient import NetworkError
 from ..matcher import Candidate, title_similarity
-from ..parser import MediaInfo
+from ..parser import MediaInfo, has_cjk
 from ..util import normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
 
 _OS_TO_INTERNAL = {
     "zh-cn": "zh-Hans", "zh-tw": "zh-Hant", "zh": "zh-Hans", "zh-hans": "zh-Hans", "zh-hant": "zh-Hant",
@@ -97,18 +96,13 @@ class OpenSubtitlesProvider(Provider):
         return ",".join(seen or ["en"])
 
     def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
-        self._headers(auth=False)  # 校验 API Key
-        if self.cfg("username") and self.cfg("password"):
-            try:
-                self._login()
-            except ProviderError:
-                # 搜索不强制依赖登录，下载时再报错；但把登录失败抛出更利于发现问题
-                raise
+        # 搜索仅使用 API Key，下载或手动测试时才需要账号登录。
+        headers = self._headers(auth=False)
         titles = media.search_titles(prefer="latin")[:4]
         if not titles:
             return []
         for title in titles:
-            if len(title.strip()) < 2:
+            if len(title.strip()) < 2 and not has_cjk(title):
                 continue
             base_params: dict[str, Any] = {
                 "query": title,
@@ -116,16 +110,16 @@ class OpenSubtitlesProvider(Provider):
                 "order_by": "download_count",
                 "page": 1,
             }
-            if media.is_tv and media.episode is not None:
+            if media.is_tv:
                 base_params["type"] = "episode"
-                base_params["season_number"] = media.season if media.season is not None else 1
-                base_params["episode_number"] = media.episode
-                if media.year:
-                    base_params["year"] = media.year
+                if media.season is not None:
+                    base_params["season_number"] = media.season
+                if media.episode is not None:
+                    base_params["episode_number"] = media.episode
             else:
                 base_params["type"] = "movie"
-                if media.year:
-                    base_params["year"] = media.year
+            if media.year:
+                base_params["year"] = media.year
             attempts: list[dict[str, Any]] = [base_params]
             if "year" in base_params:
                 # 文件名年份可能与 TMDB/OpenSubtitles 不一致，带年份无结果时去掉年份再试一次
@@ -135,7 +129,7 @@ class OpenSubtitlesProvider(Provider):
             for params in attempts:
                 try:
                     resp = self.client().request(
-                        "GET", "/api/v1/subtitles", params=params, headers=self._headers(auth=False),
+                        "GET", "/api/v1/subtitles", params=params, headers=headers,
                     )
                 except NetworkError as exc:
                     raise ProviderError(str(exc), kind="network", retryable=True) from exc
@@ -152,7 +146,7 @@ class OpenSubtitlesProvider(Provider):
                 items = data.get("data") if isinstance(data, dict) else None
                 if isinstance(items, list) and items:
                     found = self._parse_items(items, ctx, media)
-                    if found:
+                    if has_usable_candidate(media, found, ctx.languages):
                         return found
         return []
 
@@ -166,9 +160,11 @@ class OpenSubtitlesProvider(Provider):
         for item in items:
             if not isinstance(item, dict):
                 continue
-            attrs = item.get("attributes") or {}
-            files = attrs.get("files") or []
-            if not files or not isinstance(files[0], dict):
+            attrs = item.get("attributes")
+            if not isinstance(attrs, dict):
+                continue
+            files = attrs.get("files")
+            if not isinstance(files, list) or not files or not isinstance(files[0], dict):
                 continue
             file_id = files[0].get("file_id")
             file_name = str(files[0].get("file_name") or "")
@@ -177,7 +173,9 @@ class OpenSubtitlesProvider(Provider):
             uid = f"opensubtitles:{file_id}"
             if uid in seen_uids:
                 continue
-            fd = attrs.get("feature_details") or {}
+            fd = attrs.get("feature_details")
+            if not isinstance(fd, dict):
+                fd = {}
             os_lang = str(attrs.get("language") or "").lower()
             language = _OS_TO_INTERNAL.get(os_lang) or normalize_lang(os_lang)
             release = str(attrs.get("release") or "")
@@ -204,8 +202,10 @@ class OpenSubtitlesProvider(Provider):
             fmt = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else "srt"
             if fmt not in ("srt", "ass", "ssa", "vtt", "sub", "sup"):
                 fmt = "srt"
-            is_tv = str(attrs.get("feature_type") or fd.get("feature_type") or "").lower() in ("episode", "tvseries", "tv")
+            feature = str(attrs.get("feature_type") or fd.get("feature_type") or "").lower()
+            is_tv = feature in ("episode", "tvseries", "tv") or (not feature and fd.get("episode_number") is not None)
             subtitles_id = item.get("id")
+            count = str(attrs.get("download_count") or "0")
             out.append(Candidate(
                 provider=self.id,
                 uid=uid,
@@ -216,12 +216,12 @@ class OpenSubtitlesProvider(Provider):
                 language_label=str(attrs.get("language") or language),
                 fmt=fmt,
                 page_url=f"https://www.opensubtitles.com/en/subtitles/{subtitles_id}" if subtitles_id else "",
-                downloads=int(attrs.get("download_count") or 0),
+                downloads=int(count) if count.isdecimal() and len(count) <= 12 else 0,
                 uploader=str((attrs.get("uploader") or {}).get("name") or "") if isinstance(attrs.get("uploader"), dict) else "",
                 year=fd.get("year") if isinstance(fd.get("year"), int) else None,
                 season=fd.get("season_number") if is_tv and isinstance(fd.get("season_number"), int) else None,
                 episode=fd.get("episode_number") if is_tv and isinstance(fd.get("episode_number"), int) else None,
-                is_tv=True if is_tv else False,
+                is_tv=True if is_tv else (False if feature == "movie" else None),
                 note=str(attrs.get("comments") or "")[:160],
                 ref={"file_id": file_id, "file_name": file_name},
             ))
@@ -231,7 +231,8 @@ class OpenSubtitlesProvider(Provider):
         file_id = (cand.ref or {}).get("file_id")
         if not file_id:
             raise ProviderError("缺少 OpenSubtitles file_id", kind="download")
-        logged_in = self._login() if (self.cfg("username") and self.cfg("password")) else bool(self._token)
+        if self.cfg("username") and self.cfg("password"):
+            self._login()
         for attempt in range(2):
             try:
                 resp = self.client().request(

@@ -12,10 +12,9 @@ import tarfile
 import tempfile
 import zipfile
 from dataclasses import dataclass
-from typing import Any
 
+from .episodes import bare_episode, season_episode
 from .parser import SUBTITLE_EXTS
-from .util import normalize_lang
 
 TEXT_FORMATS = {"srt", "ass", "ssa", "vtt", "smi", "sbv", "lrc"}
 BINARY_FORMATS = {"sup", "sub", "idx", "sst"}
@@ -583,79 +582,9 @@ def _lang_hint_of_name(name: str) -> str:
     return ""
 
 
-_CN_NUM = {
-    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
-    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
-}
-
-
-def _cn_to_int(text: str) -> int | None:
-    text = (text or "").strip()
-    if not text:
-        return None
-    if text.isdigit():
-        return int(text)
-    if "十" in text:
-        left, _, right = text.partition("十")
-        tens = _CN_NUM.get(left, 1) if left else 1
-        ones = _CN_NUM.get(right, 0) if right else 0
-        if left and left not in _CN_NUM:
-            return None
-        if right and right not in _CN_NUM:
-            return None
-        return tens * 10 + ones
-    if len(text) == 1:
-        return _CN_NUM.get(text)
-    return None
-
-
-def _season_of_text(text: str) -> int | None:
-    if not text:
-        return None
-    m = re.search(r"(?i)(?:season|series)[ ._-]*(\d{1,2})(?![0-9])", text)
-    if m:
-        return int(m.group(1))
-    m = re.search(r"(?i)(?<![a-z0-9])s(\d{1,2})(?![0-9eE])", text)
-    if m:
-        return int(m.group(1))
-    m = re.search(r"第\s*([0-9一二三四五六七八九十两]+)\s*季", text)
-    if m:
-        return _cn_to_int(m.group(1))
-    return None
-
-
-def _episode_of_text(text: str) -> tuple[int | None, int | None]:
-    if not text:
-        return None, None
-    m = re.search(r"(?i)(?<![a-z0-9])s(\d{1,2})[ ._-]*e(?:p)?[ ._-]?(\d{1,3})(?![0-9])", text)
-    if m:
-        return int(m.group(1)), int(m.group(2))
-    m = re.search(r"(?i)s(\d{1,2})[ ._-]*e(\d{1,3})", text)
-    if m:
-        return int(m.group(1)), int(m.group(2))
-    m = re.search(r"(?i)(?<![a-z0-9])(\d{1,2})x(\d{1,3})(?![0-9])", text)
-    if m:
-        return int(m.group(1)), int(m.group(2))
-    m = re.search(r"(?i)(?<![a-z0-9])episode[ ._-]?(\d{1,3})(?![0-9])", text)
-    if m:
-        return None, int(m.group(1))
-    m = re.search(r"(?i)(?<![a-z0-9])(?:ep|e)[ ._-]?(\d{1,3})(?![a-z0-9])", text)
-    if m:
-        return None, int(m.group(1))
-    m = re.search(r"第\s*([0-9一二三四五六七八九十百]+)\s*[集话話期回]", text)
-    if m:
-        return None, _cn_to_int(m.group(1))
-    m = re.search(r"(\d{1,3})\s*[集话話期]", text)
-    if m:
-        val = int(m.group(1))
-        if 1 <= val <= 999:
-            return None, val
-    return None, None
-
-
 def _season_from_dirs(dirs: list[str]) -> int | None:
     for d in reversed(dirs):
-        val = _season_of_text(d)
+        val = season_episode(d)[0]
         if val is not None:
             return val
     return None
@@ -668,27 +597,20 @@ def _bare_episode_of_name(name: str) -> int | None:
     tokens = [t for t in re.split(r"[ ._\-\[\]\(\)]+", base) if t]
     if not tokens:
         return None
-    bad_numbers = {480, 576, 720}
-    def valid(tok: str) -> int | None:
-        if re.fullmatch(r"\d{1,3}", tok):
-            v = int(tok)
-            if 1 <= v <= 999 and v not in bad_numbers:
-                return v
-        return None
     # 文件名开头或结尾直接是集号（01.srt / 01.zh.srt / Show 02.zh / [02] Show）
     for tok in (tokens[0], tokens[-1]):
-        v = valid(tok)
+        v = bare_episode(tok)
         if v is not None:
             # 文件名只有年份/分辨率等元数据时不会进入这里；若首尾数字与视频元信息混淆，要求文件较短或含分隔符
             if len(tokens) <= 6:
                 return v
-    # Show - 02.zh.srt 这类：取唯一一个独立 1~3 位数字 token
+    # Show - 02.zh.srt 这类：取唯一一个独立集号
     nums = []
     for tok in tokens:
-        v = valid(tok)
+        v = bare_episode(tok)
         if v is not None:
             nums.append(v)
-    if len(nums) == 1 and len(tokens) <= 5 and re.search(r"(?:^|[\s._\-\[\(])\d{1,3}(?=$|[\s._\-\]\)])", base):
+    if len(nums) == 1 and len(tokens) <= 5:
         return nums[0]
     return None
 
@@ -702,29 +624,30 @@ def _episode_of_path(path: str) -> tuple[int | None, int | None]:
     base = parts[-1]
     dirs = parts[:-1]
     # 1) 文件名自带 SxxEyy / 1x02 / E02 / 第2集
-    fs, fe = _episode_of_text(base)
+    fs, fe = season_episode(base)
     if fe is not None:
         if fs is None:
             fs = _season_from_dirs(dirs)
         return fs, fe
     # 2) 每集一个文件夹：Show.S01E02/简体/字幕.srt
     for d in reversed(dirs):
-        ds, de = _episode_of_text(d)
+        ds, de = season_episode(d)
         if de is not None:
             if ds is None:
                 ds = _season_from_dirs(dirs)
             return ds, de
     # 3) 纯数字集号：Season 01/02.srt、Show - 02.zh.ass、01.srt
-    s_dir = _season_from_dirs(dirs) or _season_of_text(base)
+    s_dir = _season_from_dirs(dirs)
+    if s_dir is None:
+        s_dir = fs
     be = _bare_episode_of_name(base)
     if be is not None:
         return s_dir, be
     # 4) 纯数字集文件夹：Season 01/02/字幕.srt
     for d in reversed(dirs):
-        if re.fullmatch(r"\d{1,3}", d):
-            v = int(d)
-            if 1 <= v <= 999 and v not in (480, 576, 720):
-                return s_dir, v
+        v = bare_episode(d)
+        if v is not None:
+            return s_dir, v
     return s_dir, None
 
 
@@ -752,6 +675,7 @@ def choose_best_file(
     episode: int | None = None,
     language: str = "",
     fmt_hint: str = "",
+    require_episode: bool = False,
 ) -> SubtitleFile:
     """从（解包后的）多个字幕文件中挑出与媒体最匹配的一个。"""
     usable = [f for f in files if (_fmt_from_name(f.name) in ALL_FORMATS or f.fmt in ALL_FORMATS)]
@@ -788,9 +712,9 @@ def choose_best_file(
                 unknown.append(f)
         if exact:
             pool = exact
-        elif season_only:
+        elif not require_episode and not wrong and season_only:
             pool = season_only
-        elif unknown and (not wrong or len(detected) < 2):
+        elif not require_episode and not wrong and unknown:
             pool = unknown
         else:
             avail = _available_episodes_label(detected)

@@ -45,6 +45,8 @@ class FsWatcher:
         self.engine = engine
         self._stop = threading.Event()
         self._reload = threading.Event()
+        self._reload_lock = threading.Lock()
+        self._ready = threading.Event()
         self._thread: threading.Thread | None = None
         self._fd = -1
         self._libc = _load_libc() if os.name == "posix" else None
@@ -67,13 +69,28 @@ class FsWatcher:
 
     def stop(self) -> None:
         self._stop.set()
+        self._reload.set()
+        self._ready.set()
         self._close_fd()
         t = self._thread
         if t and t.is_alive():
             t.join(timeout=2.0)
 
     def reload(self) -> None:
-        self._reload.set()
+        # 先接管新目录，再由设置接口发起扫描，避免漏掉扫描结束后立即写入的文件。
+        with self._reload_lock:
+            if self._stop.is_set() or not self._thread or not self._thread.is_alive():
+                return
+            self._ready.clear()
+            self._reload.set()
+        if not self._ready.wait(timeout=2.0):
+            # 大目录初始化较慢时，先返回设置结果，监听就绪后补扫。
+            self._last_safety_scan = 0.0
+
+    def _mark_ready(self) -> None:
+        with self._reload_lock:
+            if not self._reload.is_set():
+                self._ready.set()
 
     def status(self) -> dict[str, Any]:
         with self._pending_lock:
@@ -257,6 +274,8 @@ class FsWatcher:
     # ------------------------------------------------------------------
     def _run(self) -> None:
         while not self._stop.is_set():
+            # 读取配置前清除通知，读取过程中收到的新配置要留到下一轮。
+            self._reload.clear()
             try:
                 cfg = self.engine.settings_snapshot()
             except Exception:
@@ -266,10 +285,11 @@ class FsWatcher:
                 self._close_fd()
                 self._available = False
                 self._watched_dirs = 0
-                self._stop.wait(1.0)
+                self._mark_ready()
+                self._reload.wait(1.0)
                 continue
-            self._reload.clear()
             self._setup(dirs)
+            self._mark_ready()
             if not self._available:
                 try:
                     self.engine._log("warn", "watch", "实时监控不可用，已改用轮询")
@@ -289,7 +309,9 @@ class FsWatcher:
                         if ready:
                             self._read_events()
                     else:
-                        self._stop.wait(0.5)
+                        self._reload.wait(0.5)
+                    if self._reload.is_set():
+                        break
                     self._process_pending(float(current_cfg.get("stabilize_seconds", 5)))
                     now = time.time()
                     if now - last_cfg_check >= 2.0:
@@ -303,9 +325,10 @@ class FsWatcher:
                     interval = max(5, int(current_cfg.get("poll_interval_seconds", 30)))
                     safety = max(interval * 4, 600) if self._available else interval
                     if now - self._last_safety_scan >= safety:
-                        self._last_safety_scan = now
                         try:
-                            self.engine.trigger_scan(False, source="watch-fallback")
+                            result = self.engine.trigger_scan(False, source="watch-fallback")
+                            if result.get("started"):
+                                self._last_safety_scan = now
                         except Exception:
                             pass
                 except Exception:

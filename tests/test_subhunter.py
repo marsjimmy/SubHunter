@@ -39,7 +39,6 @@ from subhunter.providers.base import DownloadResult, Provider, ProviderContext, 
 from subhunter.subtitles import (  # noqa: E402
     SubtitleError,
     choose_best_file,
-    decode_text,
     detect_language_from_content,
     extract_subtitle_files,
     validate_and_normalize,
@@ -687,7 +686,7 @@ class EngineIncrementalTests(EngineTestBase):
 
         r6 = self.status_of(eng, "NoSubMovie.2023.1080p.mkv")
         self.assertEqual(r6["status"], "not_found")
-        self.assertIn("未搜索到候选", r6["error"])
+        self.assertEqual(r6["error"], "已查 1 个字幕库，未找到字幕")
 
         self.assertIsNone(self.status_of(eng, "Tiny.2023.1080p.mkv"))
         self.assertIsNone(self.status_of(eng, "Big.2023.sample.mkv"))
@@ -909,6 +908,19 @@ class EngineManualTests(EngineTestBase):
 
 
 class EngineWatchTests(EngineTestBase):
+    def test_watch_ready_before_scan_finishes_after_switching_directory(self):
+        eng = self.make_engine(watch_enabled=True, scan_on_start=False)
+        eng.start()
+        wait_until(lambda: eng.watcher.status()["available"], timeout=5, message="初始监控未就绪")
+        save_settings(eng.db, {"media_dirs": [self.manual_dir]})
+        eng.apply_settings()
+        eng.scan()
+        video = os.path.join(self.manual_dir, "NextMovie.2025.1080p.mkv")
+        touch(video, 30 * 1024 * 1024)
+        wait_until(lambda: (eng.db.get_media_by_path(video) or {}).get("status") == "downloaded",
+                   timeout=6, message="切换目录后立即添加的文件未被监控发现")
+        self.assertEqual(len(self.handlers["download_calls"]), 1)
+
     def test_realtime_watch_new_and_removed_file(self):
         eng = self.make_engine(watch_enabled=True, scan_on_start=False)
         eng.start()
@@ -1002,7 +1014,7 @@ class ServerApiTests(EngineTestBase):
         code, data = self.call("GET", "/api/health")
         self.assertEqual(code, 200)
         self.assertEqual(data["app"], "SubHunter")
-        self.assertEqual(data["version"], "1.0.8")
+        self.assertEqual(data["version"], "1.0.9")
 
         # 静态页面
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=10) as resp:
@@ -1480,7 +1492,7 @@ class ProviderMultiTitleTests(unittest.TestCase):
             "attributes": {
                 "language": "zh-cn", "release": "Three.Body.2023.1080p",
                 "files": [{"file_id": 123, "file_name": "Three.Body.zh.srt"}],
-                "feature_details": {"title": "三体", "feature_type": "movie"}, "feature_type": "movie",
+                "feature_details": {"title": "三体", "feature_type": "episode", "season_number": 1, "episode_number": 1},
             },
         }
 
@@ -1497,6 +1509,7 @@ class ProviderMultiTitleTests(unittest.TestCase):
         self.assertEqual(calls, [("Three-Body", 2023), ("Three-Body", None), ("三体", 2023)])
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0].uid, "opensubtitles:123")
+        self.assertEqual((out[0].season, out[0].episode), (1, 1))
 
     def test_subdl_tries_alias_and_drops_year(self):
         from subhunter.providers.subdl import SubDLProvider
@@ -2019,7 +2032,7 @@ class FnMediaSignatureTests(unittest.TestCase):
                 return self
             def __exit__(self, *args):
                 return False
-            def read(self):
+            def read(self, size=-1):
                 return b'{"code": -2, "msg": "expired"}'
 
         class FakeOpener:
@@ -2204,7 +2217,7 @@ class FnMediaLinkerTests(unittest.TestCase):
                 return self
             def __exit__(self, *args):
                 return False
-            def read(self):
+            def read(self, size=-1):
                 return json.dumps(self.parsed).encode("utf-8")
 
         with mock.patch.object(client._opener, "open", side_effect=[FakeResp(x) for x in responses]):

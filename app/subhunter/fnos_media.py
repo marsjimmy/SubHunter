@@ -16,11 +16,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
+from .config import FNOS_CONNECTION_KEYS, fnos_url
+
 FNOS_API_PREFIX = "/v/api/v1"
 FNOS_APP_NAME = "trimemedia-web"
-DEFAULT_BASE_URL = "http://127.0.0.1:8005"
-DEFAULT_SECRET = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh"
-DEFAULT_API_KEY = "16CCEB3D-AB42-077D-36A1-F355324E4237"
+RESPONSE_LIMIT = 4 * 1024 * 1024
 DEFAULT_TIMEOUT = 10.0
 
 
@@ -81,13 +81,9 @@ def build_authx(
 
 
 def normalize_dir(path: str) -> str:
-    try:
-        value = os.path.normpath(str(path or "").strip())
-    except Exception:
+    if not isinstance(path, str) or not path.startswith("/") or "\x00" in path or ".." in path.split("/"):
         return ""
-    if not value or value == ".":
-        return ""
-    return value.rstrip("/") or "/"
+    return os.path.normpath("/" + path.lstrip("/"))
 
 
 def library_dirs(lib: dict[str, Any]) -> list[str]:
@@ -115,42 +111,50 @@ def library_dirs(lib: dict[str, Any]) -> list[str]:
     return dirs
 
 
+def _matches(directory: str, roots: list[str]) -> bool:
+    return any(directory == root or directory.startswith(root.rstrip("/") + "/") for root in roots)
+
+
 def directory_in_library(directory: str, lib: dict[str, Any]) -> bool:
-    norm = normalize_dir(directory)
-    if not norm:
-        return False
-    for root in library_dirs(lib):
-        if norm == root or norm.startswith(root.rstrip("/") + "/"):
-            return True
-    return False
+    return _matches(normalize_dir(directory), library_dirs(lib))
 
 
 def _libraries_from_response(data: Any) -> list[dict[str, Any]]:
-    if isinstance(data, list):
-        return [x for x in data if isinstance(x, dict)]
     if isinstance(data, dict):
-        for key in ("list", "items", "data"):
-            value = data.get(key)
-            if isinstance(value, list):
-                return [x for x in value if isinstance(x, dict)]
-    return []
+        data = next((data[k] for k in ("list", "items", "data") if isinstance(data.get(k), list)), None)
+    if not isinstance(data, list) or not all(isinstance(lib, dict) for lib in data):
+        raise FnMediaError("飞牛影视返回的媒体库列表无效")
+    return data
+
+
+def _library_info(client: FnMediaClient) -> list[dict[str, Any]]:
+    return [{
+        "guid": str(lib.get("guid") or lib.get("id") or ""),
+        "name": str(lib.get("name") or lib.get("title") or "未命名媒体库"),
+        "dirs": library_dirs(lib),
+    } for lib in client.list_libraries()]
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 class FnMediaClient:
     """飞牛影视私有 API 的最小客户端。"""
 
     def __init__(self, cfg: dict[str, Any], timeout: float = DEFAULT_TIMEOUT):
-        self.base_url = str(cfg.get("fnos_base_url") or DEFAULT_BASE_URL).strip().rstrip("/")
-        if not self.base_url.startswith(("http://", "https://")):
-            self.base_url = "http://" + self.base_url
+        self.base_url = fnos_url(cfg.get("fnos_base_url") or "")
         self.username = str(cfg.get("fnos_username") or "").strip()
         self.password = str(cfg.get("fnos_password") or "")
-        self.secret = str(cfg.get("fnos_secret") or DEFAULT_SECRET).strip() or DEFAULT_SECRET
-        self.api_key = str(cfg.get("fnos_api_key") or DEFAULT_API_KEY).strip() or DEFAULT_API_KEY
+        self.secret = str(cfg.get("fnos_secret") or "").strip()
+        self.api_key = str(cfg.get("fnos_api_key") or "").strip()
+        if bool(self.secret) != bool(self.api_key):
+            raise FnMediaError("请同时填写 Secret 和 API Key")
         self.timeout = timeout
         self.token = ""
         # 本机地址不走系统代理，避免 NAS 上代理变量导致 127.0.0.1 无法访问
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
     def _raw_request(
         self,
@@ -176,64 +180,70 @@ class FnMediaClient:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "authx": build_authx(
+        }
+        if self.secret and self.api_key:
+            headers["authx"] = build_authx(
                 method_up, path, params=params, body_text=body_text,
                 secret=self.secret, api_key=self.api_key,
-            ),
-        }
+            )
         if auth and self.token:
             headers["Authorization"] = self.token
         req = urllib.request.Request(url, data=data, headers=headers, method=method_up)
         try:
             with self._opener.open(req, timeout=self.timeout) as resp:
-                raw = resp.read()
+                raw = resp.read(RESPONSE_LIMIT + 1)
         except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read().decode("utf-8", errors="replace")[:300]
-            except Exception:
-                pass
-            raise FnMediaError(f"飞牛影视接口返回 HTTP {exc.code}" + (f"：{detail}" if detail else "")) from exc
-        except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", exc)
-            raise FnMediaError(f"无法连接飞牛影视服务（{self.base_url}）：{reason}") from exc
+            exc.close()
+            if exc.code != 401 or not auth:
+                if exc.code in (401, 403) and not self.secret:
+                    raise FnMediaError("请检查账号密码及影视服务是否要求签名", exc.code) from exc
+                raise FnMediaError(f"飞牛影视返回 HTTP {exc.code}", exc.code) from exc
+            parsed = {"code": -2}
         except TimeoutError as exc:
-            raise FnMediaError(f"连接飞牛影视超时（{self.base_url}）") from exc
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            raise FnMediaError("飞牛影视返回了无法解析的内容") from exc
+            raise FnMediaError("连接飞牛影视超时") from exc
+        except OSError as exc:
+            raise FnMediaError("无法连接飞牛影视，请检查地址和端口") from exc
+        else:
+            if len(raw) > RESPONSE_LIMIT:
+                raise FnMediaError("飞牛影视响应过大")
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except ValueError as exc:
+                raise FnMediaError("飞牛影视响应无效，请检查服务地址") from exc
         if not isinstance(parsed, dict):
             raise FnMediaError("飞牛影视返回格式异常")
         code = parsed.get("code")
-        if isinstance(code, str) and code.strip() in ("0", "-2"):
-            code = int(code.strip())
+        if isinstance(code, str) and len(code) <= 12:
+            try:
+                code = int(code)
+            except ValueError:
+                pass
+        if type(code) is not int:
+            raise FnMediaError("飞牛影视未返回有效状态码")
         if code == -2 and auth:
-            # 登录态失效时重新登录并仅重试一次，避免接口持续返回 -2 时无限递归
-            if _auth_retried:
-                raise FnMediaError("飞牛影视认证失败，请检查管理员账号和密码", code=code)
             self.token = ""
+            if _auth_retried:
+                raise FnMediaError("飞牛影视认证失败，请检查账号和密码", code)
             self.login()
-            return self._raw_request(
-                method_up, path, params=params, body=body, auth=auth, _auth_retried=True,
-            )
-        if code not in (0, None):
-            message = parsed.get("msg") or parsed.get("message") or f"接口错误 code={code}"
-            raise FnMediaError(str(message), code=code)
-        return parsed.get("data", {})
+            return self._raw_request(method_up, path, params=params, body=body, _auth_retried=True)
+        if code:
+            message = str(parsed.get("msg") or parsed.get("message") or "").strip().lower()
+            if code == -3 and message in ("目录参数无效", "不支持 dir_list", "unsupported dir_list", "invalid dir_list"):
+                raise FnMediaError("目录参数无效", code)
+            if any(word in message for word in ("authx", "签名", "signature")):
+                raise FnMediaError("请检查飞牛影视的签名参数", code)
+            reason = "飞牛影视接口错误" if auth else "登录失败，请检查账号和密码"
+            raise FnMediaError(f"{reason}（{code}）", code)
+        return parsed.get("data")
 
     def login(self) -> str:
         if not self.username or not self.password:
             raise FnMediaError("请填写飞牛影视管理员账号和密码")
         body = {"username": self.username, "password": self.password, "app_name": FNOS_APP_NAME}
         data = self._raw_request("POST", FNOS_API_PREFIX + "/login", body=body, auth=False)
-        token = ""
-        if isinstance(data, dict):
-            token = str(data.get("token") or data.get("access_token") or "")
-        elif isinstance(data, str):
-            token = data
-        if not token:
-            raise FnMediaError("飞牛影视登录成功但未返回 token，请确认账号密码或影视版本")
+        token = (data.get("token") or data.get("access_token")) if isinstance(data, dict) else data
+        if not isinstance(token, str) or not token.strip() or not token.isascii() or not token.isprintable():
+            raise FnMediaError("飞牛影视未返回有效登录凭据")
         self.token = token
         return token
 
@@ -244,15 +254,19 @@ class FnMediaClient:
         return _libraries_from_response(data)
 
     def scan_library(self, guid: str, dirs: list[str] | None = None) -> dict[str, Any]:
+        if not guid.strip() or guid in (".", ".."):
+            raise FnMediaError("媒体库 ID 无效")
+        if dirs is not None and (not dirs or not all(normalize_dir(d) for d in dirs)):
+            raise FnMediaError("刷新目录无效")
         if not self.token:
             self.login()
-        path = FNOS_API_PREFIX + "/mdb/scan/" + urllib.parse.quote(str(guid), safe="")
-        body: dict[str, Any] = {"dir_list": list(dirs)} if dirs else {}
+        path = FNOS_API_PREFIX + "/mdb/scan/" + urllib.parse.quote(guid, safe="")
+        body = {"dir_list": list(dirs)} if dirs is not None else {}
         try:
             self._raw_request("POST", path, body=body)
         except FnMediaError as exc:
             # -14：已有扫描任务在运行，字幕已在目录中，无需重复触发
-            if exc.code == -14 or "-14" in str(exc.code or ""):
+            if exc.code == -14:
                 return {"already_running": True}
             raise
         return {"already_running": False}
@@ -269,12 +283,15 @@ class FnMediaLinker:
     ):
         self._settings = settings_getter
         self._log_fn = log_fn
-        self._client_factory = client_factory or (lambda cfg: FnMediaClient(cfg))
+        self._client_factory = client_factory or FnMediaClient
         self._lock = threading.RLock()
         self._pending: set[str] = set()
         self._timer: threading.Timer | None = None
         self._stopped = False
-        self._warned: set[str] = set()
+        self._flush_lock = threading.Lock()
+        self._client: FnMediaClient | None = None
+        self._key: tuple | None = None
+        self._warned = False
 
     def _log(self, level: str, message: str, detail: str = "") -> None:
         if self._log_fn is not None:
@@ -283,12 +300,25 @@ class FnMediaLinker:
             except Exception:
                 pass
 
-    def _warn_once(self, key: str, message: str) -> None:
+    def _reset(self) -> None:
+        if self._timer:
+            self._timer.cancel()
+        self._timer = self._client = self._key = None
+        self._pending.clear()
+        self._warned = False
+
+    def _sync(self) -> dict[str, Any]:
+        cfg = self._settings()
+        key = tuple(cfg.get(k) for k in FNOS_CONNECTION_KEYS) if cfg.get("fnos_enabled") else None
+        if self._key != key:
+            self._reset()
+            self._key = key
+        return cfg
+
+    def reload(self) -> None:
         with self._lock:
-            if key in self._warned:
-                return
-            self._warned.add(key)
-        self._log("warn", message)
+            if not self._stopped:
+                self._sync()
 
     @staticmethod
     def _credentials_ready(cfg: dict[str, Any]) -> bool:
@@ -301,18 +331,11 @@ class FnMediaLinker:
         try:
             client = self._client_factory(cfg)
             client.login()
-            libs = client.list_libraries()
+            libraries = _library_info(client)
         except FnMediaError as exc:
             return {"ok": False, "message": exc.message}
-        except Exception as exc:
-            return {"ok": False, "message": f"测试连接失败：{exc}"}
-        libraries: list[dict[str, Any]] = []
-        for lib in libs:
-            libraries.append({
-                "guid": str(lib.get("guid") or lib.get("id") or ""),
-                "name": str(lib.get("name") or lib.get("title") or "未命名媒体库"),
-                "dirs": library_dirs(lib),
-            })
+        except Exception:
+            return {"ok": False, "message": "连接失败，请检查飞牛影视设置"}
         if libraries:
             names = "、".join(x["name"] for x in libraries[:6])
             suffix = " 等" if len(libraries) > 6 else ""
@@ -322,130 +345,107 @@ class FnMediaLinker:
         return {"ok": True, "message": message, "libraries": libraries}
 
     def notify(self, media_path: str) -> None:
-        """字幕文件写入成功后调用；按目录合并、防抖后刷新。"""
-        cfg = self._settings()
-        if not cfg.get("fnos_enabled"):
-            return
-        if not self._credentials_ready(cfg):
-            self._warn_once("missing_credentials", "飞牛影视联动已开启，但未填写管理员账号或密码")
-            return
-        if not media_path:
-            return
-        directory = normalize_dir(os.path.dirname(os.path.abspath(media_path)))
+        """从首个下载开始计时，持续下载也能按时刷新。"""
+        directory = normalize_dir(os.path.dirname(media_path))
         if not directory or not os.path.isdir(directory):
             return
-        try:
-            delay = max(0, int(cfg.get("fnos_refresh_debounce_seconds", 15)))
-        except (TypeError, ValueError):
-            delay = 15
         with self._lock:
             if self._stopped:
                 return
+            cfg = self._sync()
+            if not cfg.get("fnos_enabled"):
+                return
+            if not self._credentials_ready(cfg):
+                if not self._warned:
+                    self._warned = True
+                    self._log("warn", "请填写飞牛影视账号和密码")
+                return
             self._pending.add(directory)
-            if self._timer is not None:
-                try:
-                    self._timer.cancel()
-                except Exception:
-                    pass
-            self._timer = threading.Timer(max(0.05, float(delay)), self._flush_from_timer)
-            self._timer.daemon = True
-            self._timer.start()
+            if self._timer is None:
+                delay = max(0.05, float(cfg.get("fnos_refresh_debounce_seconds", 15)))
+                self._timer = threading.Timer(delay, self._flush_from_timer)
+                self._timer.daemon = True
+                self._timer.start()
 
     def _flush_from_timer(self) -> None:
-        with self._lock:
-            self._timer = None
-            if self._stopped or not self._pending:
-                return
-            dirs = sorted(self._pending)
-            self._pending.clear()
-        if dirs:
-            try:
-                self._flush_dirs(dirs)
-            except Exception as exc:
-                self._log("warn", f"飞牛影视联动刷新异常：{exc}")
+        self._drain(threading.current_thread())
 
     def flush_now(self) -> None:
-        """立即刷新所有等待中的目录（主要用于测试或退出前）。"""
-        with self._lock:
-            if self._timer is not None:
-                try:
-                    self._timer.cancel()
-                except Exception:
-                    pass
-                self._timer = None
-            dirs = sorted(self._pending)
-            self._pending.clear()
-        if dirs:
-            try:
-                self._flush_dirs(dirs)
-            except Exception as exc:
-                self._log("warn", f"飞牛影视联动刷新异常：{exc}")
+        self._drain(None)
 
-    def _flush_dirs(self, dirs: list[str]) -> None:
-        if not dirs:
-            return
-        cfg = self._settings()
-        if not cfg.get("fnos_enabled"):
-            return
-        if not self._credentials_ready(cfg):
-            self._warn_once("missing_credentials", "飞牛影视联动已开启，但未填写管理员账号或密码")
-            return
-        try:
-            client = self._client_factory(cfg)
-            client.login()
-            libs = client.list_libraries()
-        except Exception as exc:
-            message = exc.message if isinstance(exc, FnMediaError) else str(exc)
-            self._log("warn", f"飞牛影视联动刷新失败：{message}")
-            return
-        grouped: dict[str, dict[str, Any]] = {}
-        for directory in dirs:
-            matched = [lib for lib in libs if directory_in_library(directory, lib)]
-            if not matched:
-                self._warn_once(f"unmatched:{directory}", f"飞牛影视联动：未找到覆盖目录 {directory} 的媒体库")
+    def _drain(self, timer: threading.Thread | None) -> None:
+        # 串行使用会话，网络等待期间仍可接收下一批目录或停用联动。
+        with self._flush_lock:
+            try:
+                with self._lock:
+                    if self._stopped or (timer is not None and timer is not self._timer):
+                        return
+                    if self._timer:
+                        self._timer.cancel()
+                        self._timer = None
+                    cfg = self._sync()
+                    if not self._pending:
+                        return
+                    dirs = sorted(self._pending)
+                    self._pending.clear()
+                    if self._client is None:
+                        self._client = self._client_factory(cfg)
+                    client = self._client
+                self._flush_dirs(client, dirs)
+            except FnMediaError as exc:
+                self._log("warn", f"飞牛影视刷新失败：{exc.message}")
+            except Exception:
+                self._log("warn", "飞牛影视刷新失败，请检查联动设置")
+
+    def _active(self, client: FnMediaClient) -> bool:
+        with self._lock:
+            return self._client is client and not self._stopped
+
+    def _flush_dirs(self, client: FnMediaClient, dirs: list[str]) -> None:
+        libraries = _library_info(client)
+        grouped: dict[str, set[str]] = {}
+        names: dict[str, str] = {}
+        unmatched = set(dirs)
+        for lib in libraries:
+            guid = lib["guid"]
+            if not guid:
                 continue
-            for lib in matched:
-                guid = str(lib.get("guid") or lib.get("id") or "")
-                if not guid:
-                    continue
-                entry = grouped.setdefault(guid, {
-                    "name": str(lib.get("name") or lib.get("title") or "未命名媒体库"),
-                    "dirs": [],
-                })
-                if directory not in entry["dirs"]:
-                    entry["dirs"].append(directory)
-        for guid, entry in grouped.items():
+            matched = {d for d in dirs if _matches(d, lib["dirs"])}
+            if matched:
+                grouped.setdefault(guid, set()).update(matched)
+                names[guid] = lib["name"]
+                unmatched -= matched
+        if unmatched:
+            self._log("warn", "飞牛影视未找到覆盖目录的媒体库：" + "、".join(sorted(unmatched)[:3]))
+        for guid, paths in grouped.items():
+            if not self._active(client):
+                return
+            name = names[guid]
             fallback = False
             try:
                 try:
-                    result = client.scan_library(guid, entry["dirs"])
+                    result = client.scan_library(guid, sorted(paths))
                 except FnMediaError as exc:
-                    # 某些影视版本不接受 dir_list，业务错误时退回整库刷新
-                    if exc.code is None:
+                    if exc.code != -3 or exc.message != "目录参数无效":
                         raise
+                    if not self._active(client):
+                        return
                     fallback = True
                     result = client.scan_library(guid, None)
-            except Exception as exc:
-                message = exc.message if isinstance(exc, FnMediaError) else str(exc)
-                self._log("warn", f"飞牛影视联动：刷新媒体库「{entry['name']}」失败：{message}")
+            except FnMediaError as exc:
+                self._log("warn", f"刷新「{name}」失败：{exc.message}")
+                if exc.code in (-2, 401):
+                    return
                 continue
             if result.get("already_running"):
-                self._log("info", f"飞牛影视正在扫描媒体库「{entry['name']}」，已跳过重复触发")
+                self._log("info", f"飞牛影视正在扫描「{name}」")
             elif fallback:
-                self._log("info", f"已通知飞牛影视刷新整个媒体库「{entry['name']}」")
+                self._log("info", f"已通知飞牛影视刷新整个媒体库「{name}」")
             else:
-                dirs_text = "、".join(entry["dirs"][:3])
-                if len(entry["dirs"]) > 3:
-                    dirs_text += " 等"
-                self._log("info", f"已通知飞牛影视刷新媒体库「{entry['name']}」：{dirs_text}")
+                self._log("info", f"已通知飞牛影视刷新「{name}」的 {len(paths)} 个目录",
+                          "、".join(sorted(paths)[:3]))
 
     def stop(self) -> None:
         with self._lock:
             self._stopped = True
-            if self._timer is not None:
-                try:
-                    self._timer.cancel()
-                except Exception:
-                    pass
-                self._timer = None
-            self._pending.clear()
+            self._reset()
