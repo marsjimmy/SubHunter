@@ -8,6 +8,7 @@
 #   RUNTIME_SRC=/path/to/runtime   指定对应架构的 Python 3.12 运行时目录（含 bin/python3.12 与 lib/）
 #                                  默认：x86 用 fnos/runtime；arm 优先 fnos/runtime-arm64、fnos/runtime-arm
 #   SEVENZIP_BIN=/path/to/7zz           指定对应架构的 7zz（默认：x86 用 tools/7zz；arm 优先 tools/7zz-arm64）
+#   STRIP=/path/to/strip                指定对应架构的 strip（默认：x86 用 strip；arm 优先 aarch64-linux-gnu-strip、llvm-strip）
 #
 # 示例：
 #   # x86_64
@@ -187,6 +188,54 @@ install -m 0755 "$SRC_7ZZ" "$STAGE/app/subhunter/subhunter/tools/7zz"
 cp -a "${RUNTIME_SRC}/bin/python3.12" "$STAGE/app/runtime/bin/python3.12"
 (cd "${RUNTIME_SRC}/lib" && tar --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' -cf - .) \
     | (cd "$STAGE/app/runtime/lib" && tar -xf -)
+
+# 3.1 精简运行时：删除 Web 服务用不到的图形界面、打包工具、头文件及重复的 libpython 共享库
+RUNTIME_STAGE="$STAGE/app/runtime"
+rm -rf \
+    "$RUNTIME_STAGE/lib/python3.12/site-packages" \
+    "$RUNTIME_STAGE/lib/python3.12/ensurepip" \
+    "$RUNTIME_STAGE/lib/python3.12/idlelib" \
+    "$RUNTIME_STAGE/lib/python3.12/tkinter" \
+    "$RUNTIME_STAGE/lib/python3.12/turtledemo" \
+    "$RUNTIME_STAGE/lib/python3.12/turtle.py" \
+    "$RUNTIME_STAGE/lib/python3.12/lib2to3" \
+    "$RUNTIME_STAGE/lib/python3.12/pydoc_data" \
+    "$RUNTIME_STAGE/lib/python3.12/venv" \
+    "$RUNTIME_STAGE"/lib/python3.12/config-3.12-* \
+    "$RUNTIME_STAGE/lib/tcl8" \
+    "$RUNTIME_STAGE/lib/tcl8.6" \
+    "$RUNTIME_STAGE/lib/tk8.6" \
+    "$RUNTIME_STAGE/lib/Tix8.4.3" \
+    "$RUNTIME_STAGE/lib/itcl4.2.4" \
+    "$RUNTIME_STAGE/lib/thread2.8.9" \
+    "$RUNTIME_STAGE/lib/pkgconfig"
+# 仅当解释器本身不依赖 libpython（NEEDED 中没有 libpython）时才删除重复的共享库
+if command -v readelf >/dev/null 2>&1 && ! readelf -d "$RUNTIME_STAGE/bin/python3.12" 2>/dev/null | grep -q 'NEEDED.*libpython'; then
+    rm -f "$RUNTIME_STAGE"/lib/libpython3.12.so* "$RUNTIME_STAGE"/lib/libpython3.so*
+fi
+# 去掉目标架构 Python 二进制中的符号表（交叉构建时需对应架构的 strip）
+STRIP_TOOL="${STRIP:-}"
+if [ -z "$STRIP_TOOL" ]; then
+    if [ "$PLATFORM" = "arm" ]; then
+        for candidate in aarch64-linux-gnu-strip llvm-strip; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+                STRIP_TOOL="$candidate"
+                break
+            fi
+        done
+    else
+        STRIP_TOOL="$(command -v strip 2>/dev/null || true)"
+    fi
+fi
+if [ -n "$STRIP_TOOL" ] && command -v "$STRIP_TOOL" >/dev/null 2>&1; then
+    "$STRIP_TOOL" --strip-unneeded "$RUNTIME_STAGE/bin/python3.12" 2>/dev/null || true
+    for so in "$RUNTIME_STAGE"/lib/python3.12/lib-dynload/*.so; do
+        [ -f "$so" ] || continue
+        "$STRIP_TOOL" --strip-unneeded "$so" 2>/dev/null || true
+    done
+else
+    echo "提示：未找到适用于 ${ARCH_LABEL} 的 strip，跳过二进制符号精简。" >&2
+fi
 
 # 4. 打包（无开发者签名，使用 --nosign）
 cd "${ROOT}/fnos/build"
