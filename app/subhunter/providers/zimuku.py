@@ -9,7 +9,7 @@ from typing import Any
 from ..httpclient import NetworkError
 from ..matcher import Candidate, title_similarity
 from ..parser import MediaInfo
-from .base import DownloadResult, Provider, ProviderContext, ProviderError
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
 
 _BLOCK_HINTS = ("网站访问认证", "访问认证", "yunsuo", "安全验证", "人机验证", "请开启javascript", "cloudflare", "captcha")
 
@@ -58,32 +58,13 @@ class ZimukuProvider(Provider):
             raise ProviderError(f"字幕库返回 HTTP {resp.status}", kind="error")
         return text, url
 
-    def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
-        titles = media.search_titles(prefer="cjk")[:3]
-        if not titles:
-            return []
-        entries: list[tuple[str, str]] = []
-        for title in titles:
-            queries: list[str] = []
-            if media.is_tv and media.episode is not None:
-                season = media.season if media.season is not None else 1
-                queries.append(f"{title} S{season:02d}E{media.episode:02d}")
-            queries.append(title)
-            for q in queries:
-                try:
-                    text, url = self._get_html("/search?q=" + urllib.parse.quote(q))
-                except ProviderError as exc:
-                    if exc.kind == "blocked":
-                        raise
-                    continue
-                found = self._parse_search(text)
-                if found:
-                    entries = found
-                    break
-            if entries:
-                break
-        if not entries:
-            return []
+    def _build_candidates(
+        self,
+        entries: list[tuple[str, str]],
+        titles: list[str],
+        media: MediaInfo,
+        ctx: ProviderContext,
+    ) -> list[Candidate]:
         wanted = set(ctx.languages)
         out: list[Candidate] = []
         base_titles = [t.lower().replace(" ", "") for t in titles]
@@ -127,6 +108,31 @@ class ZimukuProvider(Provider):
                     ref={"href": item["href"]},
                 ))
         return out
+
+    def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
+        titles = media.search_titles(prefer="cjk")[:4]
+        if not titles:
+            return []
+        for title in titles:
+            queries: list[str] = []
+            if media.is_tv and media.episode is not None:
+                season = media.season if media.season is not None else 1
+                queries.append(f"{title} S{season:02d}E{media.episode:02d}")
+            queries.append(title)
+            for q in queries:
+                try:
+                    text, _url = self._get_html("/search?q=" + urllib.parse.quote(q))
+                except ProviderError as exc:
+                    if exc.kind == "blocked":
+                        raise
+                    continue
+                found = self._parse_search(text)
+                if not found:
+                    continue
+                trial = self._build_candidates(found, titles, media, ctx)
+                if has_usable_candidate(media, trial, ctx.languages):
+                    return trial
+        return []
 
     @staticmethod
     def _parse_search(text: str) -> list[tuple[str, str]]:

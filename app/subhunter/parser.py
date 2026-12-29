@@ -16,6 +16,9 @@ VIDEO_EXTS = {
     ".rm", ".webm", ".mpg", ".mpeg", ".vob", ".iso", ".m4v", ".3gp", ".f4v", ".divx",
     ".ogm", ".asf", ".dat", ".theora", ".ogv", ".m2v", ".mpv", ".tp", ".trp", ".evo",
     ".dvr-ms", ".wtv", ".mxf", ".3g2", ".mvb",
+    # 补充常见录制/分流/移动端后缀，避免媒体库里有文件但扫描不到
+    ".m2t", ".m1v", ".m2p", ".m4p", ".3gpp", ".3gpp2", ".amv", ".dvr", ".f4p",
+    ".ismv", ".mod", ".nut", ".qt", ".rec", ".tod", ".vro", ".mkv3d",
 }
 STRM_EXTS = {".strm"}
 MEDIA_EXTS = VIDEO_EXTS | STRM_EXTS
@@ -44,26 +47,31 @@ _TAG_PATTERN = re.compile(
     r"(?=$|[\s._\-\]】\)\]])"
 )
 
+_CN_NUMBER_CHARS = "零一二三四五六七八九十两"
 _TV_PATTERNS = [
     re.compile(r"(?i)(?:^|[^a-z0-9])s(\d{1,2})[ ._-]?e(\d{1,3})(?:[^a-z0-9]|$)"),
     re.compile(r"(?i)(?:^|[^a-z0-9])(\d{1,2})x(\d{1,3})(?:[^a-z0-9]|$)"),
     re.compile(r"(?i)(?:season|series)[ ._-]?(\d{1,2})[ ._-]?(?:episode|ep\.?)[ ._-]?(\d{1,3})"),
-    re.compile(r"第\s*(\d{1,2})\s*季.*?第\s*(\d{1,3})\s*[集话話期]"),
+    re.compile(r"第\s*(\d{1,2}|[零一二三四五六七八九十两]{1,3})\s*季.*?第\s*(\d{1,3}|[零一二三四五六七八九十两]{1,4})\s*[集话話期]"),
     re.compile(r"S(\d{1,2})E(\d{1,3})"),
 ]
 _TV_EP_ONLY = [
-    re.compile(r"第\s*(\d{1,3})\s*[集话話期]"),
+    re.compile(r"第\s*(\d{1,3}|[零一二三四五六七八九十两]{1,4})\s*[集话話期]"),
+    re.compile(r"(?i)(?:^|[^a-z0-9])episode[ ._-]?(\d{1,3})(?:[^a-z0-9]|$)"),
     re.compile(r"(?i)(?:^|[^a-z0-9])ep[ ._-]?(\d{1,3})(?:[^a-z0-9]|$)"),
     re.compile(r"(?i)(?:^|[^a-z0-9])e(\d{1,3})(?:[^a-z0-9]|$)"),
 ]
 _SEASON_ONLY = [
     re.compile(r"(?i)(?:^|[^a-z0-9])(?:season|series|s)[ ._-]?(\d{1,2})(?:[^a-z0-9]|$)"),
-    re.compile(r"第\s*(\d{1,2})\s*季"),
+    re.compile(r"第\s*(\d{1,2}|[零一二三四五六七八九十两]{1,3})\s*季"),
 ]
 _YEAR_RE = re.compile(r"(?<![0-9])((?:19|20)\d{2})(?![0-9pPiIkK])")
-_ANIME_EP_RE = re.compile(r"(?:^|\s)-\s*(\d{1,3})(?:v\d)?(?:\s*[\[\(]|$)")
+_ANIME_EP_RE = re.compile(r"(?:^|[\s._])[-–]\s*(\d{1,3})(?:v\d)?(?:\s*[\[\(（【]|\s*$)")
+_ANIME_COMPACT_EP_RE = re.compile(r"(?<=[A-Za-z\u3400-\u9fff])[-_]\s*(\d{1,3})(?:v\d)?(?:\s*[\[\(（【]|\s*$)")
+_BRACKET_EP_RE = re.compile(r"[\[【]\s*(\d{1,3})(?:v\d)?\s*[\]】]")
 _GROUP_TAIL_RE = re.compile(r"-([A-Za-z0-9][A-Za-z0-9@._]{1,24})$")
 _BRACKET_GROUP_RE = re.compile(r"^\s*[\[【]([^\]】]{2,24})[\]】]")
+_DOMAIN_RE = re.compile(r"(?i)(?:^|[\s._\-\[\(【])(?:www\.[a-z0-9-]+\.[a-z]{2,8}|[a-z0-9-]{2,}\.(?:com|net|org|info|xyz|top|vip|cc))(?=$|[\s._\-\]\)】])")
 _GENERIC_NAMES = {
     "index", "play", "video", "stream", "watch", "movie", "episode", "ep", "main",
     "default", "source", "media", "file", "video", "vod", "playlist", "master",
@@ -186,16 +194,139 @@ def _extract_quality(stem: str) -> tuple[str, str, str]:
     return resolution, source, group
 
 
-def _find_year(stem: str) -> int | None:
-    for m in _YEAR_RE.finditer(stem):
+def _to_int_token(token: str) -> int | None:
+    text = str(token or "").strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    cn = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+    if all(ch in _CN_NUMBER_CHARS for ch in text):
+        if "十" in text:
+            left, right = text.split("十", 1)
+            tens = 1 if not left else cn.get(left)
+            ones = 0 if not right else cn.get(right)
+            if tens is None or ones is None:
+                return None
+            return tens * 10 + ones
+        if len(text) == 1:
+            return cn.get(text)
+    return None
+
+
+def _year_positions(stem: str) -> list[tuple[int, int]]:
+    """返回可当作年份的 (位置, 年份) 列表。
+
+    标题开头就是年份数字（如电影《1917》《2012》）时跳过该数字；
+    但《1917.2019》里第二个 2019 前面已有数字 1917，仍应识别为年份。
+    """
+    out: list[tuple[int, int]] = []
+    for m in _YEAR_RE.finditer(stem or ""):
         before = stem[: m.start()]
-        # 标题开头就是一个年份数字（如电影《1917》《2012》）时不能当作年份
-        if not re.search(r"[\u3400-\u9fffA-Za-z]", before):
+        if not re.search(r"[\u3400-\u9fffA-Za-z0-9]", before):
             continue
         year = int(m.group(1))
         if 1900 <= year <= time.localtime().tm_year + 2:
-            return year
-    return None
+            out.append((m.start(), year))
+    return out
+
+
+def _find_year(stem: str) -> int | None:
+    found = _year_positions(stem)
+    return found[0][1] if found else None
+
+
+def _bracket_is_noise(text: str) -> bool:
+    s = (text or "").strip()
+    if not s:
+        return True
+    if re.fullmatch(r"(?i)\d{1,3}(?:v\d)?", s):
+        return True
+    if re.fullmatch(r"(?i)(?:19|20)\d{2}", s):
+        return True
+    if re.fullmatch(r"(?i)(?:8k|4k|2k|uhd|\d{3,4}[pi]|1080i|hdr(?:10\+?)?|dovi|dv|sdr|10bit|8bit|12bit)", s):
+        return True
+    if re.fullmatch(r"(?i)x26[45]|h\.?26[45]|hevc|avc|av1|aac\d*(?:\.\d)?|ac3|eac3|ddp?\d*(?:\.\d)?|flac|lpcm|dts(?:[-. ]?hd)?(?:\s*ma)?", s):
+        return True
+    if re.fullmatch(r"(?i)(?:web[-. ]?dl|webrip|bluray|bdrip|remux|hdtv|dvdrip)", s):
+        return True
+    if re.fullmatch(r"(?i)s\d{1,2}(?:[ ._-]?e\d{1,3})?|episode[ ._-]?\d{1,3}|ep[ ._-]?\d{1,3}|第\s*\d+\s*[集话話期]|season[ ._-]*\d+", s):
+        return True
+    if re.fullmatch(r"(?i)chs|cht|gb|big5|sc|tc|eng|jpn|jp|kor|kr|zh", s):
+        return True
+    if re.fullmatch(r"(?i)(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|info|xyz|top|vip|cc)", s):
+        return True
+    if re.search(r"(?i)字幕|字幕组|字幕組|压制|壓制|发布|發布|搬运|搬運|简繁|簡繁|简中|繁中|簡中|繁中|简体|繁体|簡體|繁體|中字|双语|雙語|高清|超清|蓝光|藍光|全集|完结|完結", s) and len(s) <= 24:
+        return True
+    return False
+
+
+def _looks_release_group_token(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or len(s) > 24:
+        return False
+    if re.search(r"(?i)字幕|组$|組$|压制|发布|搬运|fansub|subs?|team|group|studio|rip|house|raws?|屋$|社$|坊$|团$", s):
+        return True
+    if re.fullmatch(r"[A-Za-z0-9@._\- ]{2,24}", s) and not re.fullmatch(r"(?i)rec|vhs|hdr|uhd|4k|s\d+e\d+", s):
+        return True
+    return False
+
+
+def _strip_leading_bracket_groups(stem: str) -> str:
+    """去掉文件名开头的发布组/画质标签，如 [SubGroup][Title] -> Title。"""
+    text = (stem or "").lstrip()
+    if not text.startswith(("[", "【")):
+        return stem
+    rest = text
+    consumed = False
+    while rest and rest[0] in "[【":
+        m = re.match(r"^[\[【]([^\]】]*)[\]】]\s*", rest)
+        if not m:
+            break
+        inner = m.group(1).strip()
+        if not (_looks_release_group_token(inner) or _bracket_is_noise(inner)):
+            break
+        rest = rest[m.end():]
+        consumed = True
+    if consumed and rest and re.search(r"[0-9A-Za-z\u3400-\u9fff]", rest):
+        # 后面若只是续集数字（如 [REC] 2）则不要误删片名
+        if re.fullmatch(r"[\d\s._\-]+", rest.strip()):
+            return stem
+        return rest.lstrip()
+    return stem
+
+
+def _clean_title_text(text: str) -> str:
+    t = _DOMAIN_RE.sub(" ", text or "")
+
+    def repl(m: re.Match[str]) -> str:
+        inner = m.group(1).strip()
+        if not inner or _bracket_is_noise(inner):
+            return " "
+        return " " + inner + " "
+
+    t = re.sub(r"[\[【]([^\]】]*)[\]】]", repl, t)
+    t = re.sub(r"[\s._\-\(\[【]+$", "", t)
+    t = re.sub(r"^[\s._\-\]】\)]+", "", t)
+    return _norm_spaces(t)
+
+
+def _bracket_only_media_title(stem: str) -> str:
+    """处理整段都由方括号组成的动画命名，如 [SubGroup][葬送的芙莉莲][01][1080p]。"""
+    text = (stem or "").strip()
+    if not text.startswith(("[", "【")):
+        return ""
+    outside = re.sub(r"[\[【][^\]】]*[\]】]", " ", text)
+    if re.sub(r"[\s._\-]+", "", outside):
+        return ""
+    segments = re.findall(r"[\[【]\s*([^\]】]*?)\s*[\]】]", text)
+    meaningful = [seg for seg in segments if seg and not _bracket_is_noise(seg)]
+    if not meaningful:
+        return ""
+    # 典型结构 [字幕组][片名][集数][画质]：第一个通常是发布组，其余合并为片名
+    cand = " ".join(meaningful[1:]) if len(meaningful) >= 2 else meaningful[0]
+    cand = _clean_title_text(cand)
+    return cand if cand and not _title_is_weak(cand) else ""
 
 
 def _parse_season_from_folder(folder_name: str) -> int | None:
@@ -227,7 +358,7 @@ def _clean_title_before(stem: str, cut_index: int) -> str:
     title = re.sub(r"[\s._\-\(\[【]+$", "", title)
     title = re.sub(r"^[\s._\-\]】\)]+", "", title)
     title = title.replace("_", " ").strip()
-    return _norm_spaces(title)
+    return _clean_title_text(_norm_spaces(title))
 
 
 def parse_media_name(
@@ -245,109 +376,189 @@ def parse_media_name(
 
     working_stem = stem
     # ① .strm 文件名过于通用时，尝试使用 URL 中的文件名
-    if is_strm and strm_url:
-        if _is_generic_stem(stem):
-            url_name = _name_from_url(strm_url)
-            if url_name and not _is_generic_stem(url_name):
-                working_stem = _strip_ext(url_name)[0]
+    if is_strm and strm_url and _is_generic_stem(stem):
+        url_name = _name_from_url(strm_url)
+        if url_name and not _is_generic_stem(url_name):
+            working_stem = _strip_ext(url_name)[0]
 
     raw_title = working_stem
     info = MediaInfo(raw_title=raw_title, strm_url=strm_url)
 
-    # ② 电视剧集数识别
-    season = episode = None
-    tv_text = working_stem
-    for pat in _TV_PATTERNS:
-        m = pat.search(tv_text)
-        if m:
-            try:
-                s, e = int(m.group(1)), int(m.group(2))
-            except (TypeError, ValueError):
-                continue
-            if 0 <= s <= 60 and 0 < e <= 999:
-                season, episode = s, e
-                break
-
-    folder_season = None
     parent_name = os.path.basename(parent_dir.rstrip("/\\")) if parent_dir else ""
     folder_season = _parse_season_from_folder(parent_name)
     folder_title = ""
     if folder_season is not None and parent_dir:
         grand = os.path.dirname(parent_dir.rstrip("/\\"))
         folder_title = os.path.basename(grand) if grand else ""
+    folder_title_clean = _clean_folder_title(folder_title) if folder_title else ""
+    if folder_title_clean and _alias_key(folder_title_clean) in _GENERIC_ALIAS_KEYS:
+        folder_title_clean = ""
+    parent_clean = _clean_folder_title(parent_name) if parent_name else ""
+    if parent_clean and _alias_key(parent_clean) in _GENERIC_ALIAS_KEYS:
+        parent_clean = ""
 
-    # 动画/剧集命名的 “ - 01 ” 形式：只在目录带季信息或 NFO 表明是剧集时启用
+    # ② 电视剧集数识别
+    season = episode = None
+    for pat in _TV_PATTERNS:
+        m = pat.search(working_stem)
+        if not m:
+            continue
+        s_val, e_val = _to_int_token(m.group(1)), _to_int_token(m.group(2))
+        if s_val is None or e_val is None:
+            continue
+        if 0 <= s_val <= 60 and 0 < e_val <= 999:
+            season, episode = s_val, e_val
+            break
+
+    leading_anime = bool(re.match(r"^\s*[\[【]", working_stem))
+    # 仅在明确的季目录/NFO 标记下启用带空格或连字符的集数猜测，避免把《Apollo 13》《Catch-22》误判成剧集
+    folder_hint_tv = folder_season is not None or bool(nfo.get("is_tv"))
+
+    # 动画/剧集命名的 “ - 01 ”“Show-01”“Show 01” 形式
     if season is None and episode is None:
-        folder_hint_tv = folder_season is not None or bool(nfo.get("is_tv"))
-        m = _ANIME_EP_RE.search(working_stem)
-        if m and (folder_hint_tv or re.match(r"^\s*[\[【]", working_stem)):
-            episode = int(m.group(1))
-            season = folder_season if folder_season is not None else 1
+        for pat in (_ANIME_EP_RE, _ANIME_COMPACT_EP_RE):
+            m = pat.search(working_stem)
+            if not m:
+                continue
+            if pat is _ANIME_COMPACT_EP_RE:
+                if not folder_hint_tv:
+                    continue
+            elif not (folder_hint_tv or leading_anime):
+                continue
+            ep_val = _to_int_token(m.group(1))
+            if ep_val is not None and 0 < ep_val <= 999:
+                episode = ep_val
+                season = folder_season if folder_season is not None else 1
+                break
+    if season is None and episode is None:
+        # [SubGroup][Title][01][1080p]
+        m = _BRACKET_EP_RE.search(working_stem)
+        if m and (folder_hint_tv or leading_anime):
+            ep_val = _to_int_token(m.group(1))
+            if ep_val is not None and 0 < ep_val <= 999:
+                episode = ep_val
+                season = folder_season if folder_season is not None else 1
+        if episode is None and folder_hint_tv:
+            m = re.search(r"(?<![0-9A-Za-z])[ ._](\d{1,3})(?:v\d)?(?:\s*[\[\(（【]|\s*$)", working_stem)
+            if m:
+                ep_val = _to_int_token(m.group(1))
+                if ep_val is not None and 0 < ep_val <= 999:
+                    episode = ep_val
+                    season = folder_season if folder_season is not None else 1
+    if season is None and episode is None:
+        # 纯集数文件名：Season 01/01.mkv、Show (2016)/01.mkv
+        m = re.fullmatch(r"\s*(?:第\s*)?(\d{1,3}|[零一二三四五六七八九十两]{1,4})\s*(?:[话話期]|集)?\s*(?:v\d+)?\s*", working_stem, re.I)
+        if m and (folder_hint_tv or (bool(parent_clean) and folder_season is None)):
+            ep_val = _to_int_token(m.group(1))
+            if ep_val is not None and 0 < ep_val <= 999:
+                episode = ep_val
+                season = folder_season if folder_season is not None else 1
     if episode is None:
         for pat in _TV_EP_ONLY:
             m = pat.search(working_stem)
-            if m:
-                episode = int(m.group(1))
-                season = folder_season if folder_season is not None else (season if season is not None else 1)
-                break
+            if not m:
+                continue
+            ep_val = _to_int_token(m.group(1))
+            if ep_val is None or not (0 < ep_val <= 999):
+                continue
+            episode = ep_val
+            season = folder_season if folder_season is not None else (season if season is not None else 1)
+            break
     if season is None and folder_season is not None and episode is not None:
         season = folder_season
 
     # NFO 补全
     if season is None and nfo.get("season") is not None:
-        season = nfo.get("season")
+        try:
+            season = int(nfo.get("season"))
+        except (TypeError, ValueError):
+            season = None
     if episode is None and nfo.get("episode") is not None:
-        episode = nfo.get("episode")
+        try:
+            episode = int(nfo.get("episode"))
+        except (TypeError, ValueError):
+            episode = None
 
     is_tv = bool(episode is not None and (season is not None or nfo.get("is_tv") or folder_season is not None))
     if nfo.get("is_tv") and episode is None and nfo.get("episode") is not None:
-        episode = nfo.get("episode")
-        is_tv = True
+        try:
+            episode = int(nfo.get("episode"))
+        except (TypeError, ValueError):
+            episode = None
+        is_tv = episode is not None
     if season is not None and episode is not None:
         is_tv = True
 
-    # ③ 标题截断：找最早的“年份 / 质量标记 / 剧集标记 / 中文标签”位置
-    cut_candidates: list[int] = []
-    for m in _YEAR_RE.finditer(working_stem):
-        before = working_stem[: m.start()]
-        if re.search(r"[\u3400-\u9fffA-Za-z]", before):
-            year_cand = int(m.group(1))
-            if 1900 <= year_cand <= time.localtime().tm_year + 2:
-                cut_candidates.append(m.start())
-                break
-    m_tag = _TAG_PATTERN.search(working_stem)
-    if m_tag:
-        cut_candidates.append(m_tag.start())
-    if season is not None and episode is not None:
-        for m in re.finditer(r"(?i)s\d{1,2}[ ._-]?e\d{1,3}|第\s*\d{1,2}\s*[季集话話期]|\b\d{1,2}x\d{1,3}\b", working_stem):
-            cut_candidates.append(m.start())
-            break
-    if cut_candidates:
-        cut = min(cut_candidates)
-        title = _clean_title_before(working_stem, cut)
+    # ③ 标题提取：支持 [SubGroup][片名][01][1080p] 等动画命名
+    bracket_title = _bracket_only_media_title(working_stem)
+    if bracket_title:
+        title = bracket_title
     else:
-        title = _norm_spaces(re.sub(r"[\[【][^\]】]*[\]】]", " ", working_stem))
-        title = _clean_title_before(title + " ", len(title) + 1)
+        title_source = _strip_leading_bracket_groups(working_stem)
+        cut_candidates: list[int] = []
+        year_positions = _year_positions(title_source)
+        if year_positions:
+            cut_candidates.append(year_positions[0][0])
+        m_tag = _TAG_PATTERN.search(title_source)
+        if m_tag:
+            cut_candidates.append(m_tag.start())
+        if episode is not None and is_tv:
+            ep_pos = None
+            for pat in (
+                r"(?i)s\d{1,2}[ ._-]?e\d{1,3}",
+                r"(?i)(?:^|[^a-z0-9])(?:\d{1,2}x\d{1,3})(?:[^a-z0-9]|$)",
+                r"第\s*(?:\d{1,2}|[零一二三四五六七八九十两]{1,3})\s*[季集话話期]",
+                r"(?i)(?:^|[^a-z0-9])(?:episode|ep|e)[ ._-]?\d{1,3}(?:[^a-z0-9]|$)",
+            ):
+                mm = re.search(pat, title_source)
+                if mm:
+                    pos = mm.start()
+                    ep_pos = pos if ep_pos is None else min(ep_pos, pos)
+            for pat in (_ANIME_EP_RE, _ANIME_COMPACT_EP_RE, _BRACKET_EP_RE):
+                mm = pat.search(title_source)
+                if not mm:
+                    continue
+                if pat is _ANIME_COMPACT_EP_RE and not folder_hint_tv:
+                    continue
+                if pat is _BRACKET_EP_RE and not (folder_hint_tv or leading_anime):
+                    continue
+                ep_pos = mm.start() if ep_pos is None else min(ep_pos, mm.start())
+            if ep_pos is not None:
+                cut_candidates.append(ep_pos)
+        if cut_candidates:
+            title = _clean_title_before(title_source, min(cut_candidates))
+        else:
+            title = _clean_title_text(title_source)
 
     # 去掉标题中残留的单独年份括号等
     title = re.sub(r"[\(\[（【]\s*(?:19|20)\d{2}\s*[\)\]）】]", "", title).strip(" ._-")
+    title = _clean_title_text(title)
 
-    # 标题为空 / 太泛（例如 01.mkv、S01E01.mkv）时，用剧集文件夹名或 NFO 片名
+    def _usable_fallback(text: str) -> str:
+        cleaned = _clean_title_text(text or "")
+        if not cleaned or _title_is_weak(cleaned):
+            return ""
+        if _alias_key(cleaned) in _GENERIC_ALIAS_KEYS:
+            return ""
+        return cleaned
+
+    # 标题为空 / 太泛（例如 01.mkv、Episode 03.mkv）时，用剧集文件夹名或 NFO 片名
     if _title_is_weak(title):
         fallback = ""
         if nfo.get("showtitle"):
-            fallback = str(nfo["showtitle"])
-        elif folder_title:
-            fallback = _clean_folder_title(folder_title)
-        elif nfo.get("title"):
-            fallback = str(nfo["title"])
-        elif parent_name and folder_season is None:
-            fallback = _clean_folder_title(parent_name)
+            fallback = _usable_fallback(str(nfo["showtitle"]))
+        if not fallback and folder_title_clean:
+            fallback = _usable_fallback(folder_title_clean)
+        if not fallback and nfo.get("title"):
+            fallback = _usable_fallback(str(nfo["title"]))
+        if not fallback and parent_clean and folder_season is None:
+            fallback = _usable_fallback(parent_clean)
         if fallback:
             title = fallback
 
     # ④ 年份
-    year = _find_year(working_stem)
+    year_found = _year_positions(working_stem)
+    year = year_found[0][1] if year_found else None
     if year is None and nfo.get("year"):
         try:
             y = int(str(nfo["year"])[:4])
@@ -357,6 +568,10 @@ def parse_media_name(
             pass
     if year is None and folder_title:
         fy = _find_year(folder_title)
+        if fy:
+            year = fy
+    if year is None and parent_name and folder_season is None:
+        fy = _find_year(parent_name)
         if fy:
             year = fy
 
@@ -369,9 +584,10 @@ def parse_media_name(
                 alt_title = val
                 break
 
+    original_title = title
     # 电视剧目录名有时比文件名中的标题更准确（如 “01.mkv” 位于 “怪奇物语 (2016)/Season 01/”）
-    if is_tv and folder_title:
-        ft = _clean_folder_title(folder_title)
+    if is_tv and folder_title_clean:
+        ft = folder_title_clean
         fyear = _find_year(folder_title)
         if _title_is_weak(title) or (_title_title_ratio(title, ft) < 0.5 and ft):
             title = ft
@@ -385,7 +601,7 @@ def parse_media_name(
     alt_title = re.sub(r"\s+", " ", alt_title).strip()
 
     # 收集中英文/NFO/目录别名，字幕库搜索和匹配打分都会用到
-    alias_candidates: list[str] = [title, alt_title]
+    alias_candidates: list[str] = [title, alt_title, original_title]
     if is_tv:
         for key in ("showtitle", "originaltitle", "original_title"):
             val = str(nfo.get(key) or "").strip()
@@ -413,8 +629,8 @@ def parse_media_name(
 
     aliases: list[str] = []
     seen_alias_keys: set[str] = set()
-    for base in (title, alt_title):
-        key = _alias_key(base)
+    for base_title in (title, alt_title):
+        key = _alias_key(base_title)
         if key:
             seen_alias_keys.add(key)
     for cand in alias_candidates:
@@ -449,7 +665,6 @@ def parse_media_name(
     info.from_nfo = dict(nfo)
     return info
 
-
 def _title_title_ratio(a: str, b: str) -> float:
     from difflib import SequenceMatcher
     from .util import normalize_title
@@ -465,6 +680,9 @@ def _title_is_weak(title: str) -> bool:
     if len(t) < 2:
         return True
     if re.fullmatch(r"(?i)[\d\s._\-]+", t):
+        # 《1917》《2012》这类纯数字电影片名不应被当成弱标题
+        if re.fullmatch(r"(?:19|20)\d{2}", t):
+            return False
         return True
     if re.fullmatch(r"(?i)(?:s\d+e\d+|e\d+|ep\d+|episode\s*\d+|第?\d+[集话話期]?)", t):
         return True
@@ -475,6 +693,11 @@ def _clean_folder_title(folder_name: str) -> str:
     name = (folder_name or "").strip().replace("_", " ")
     if not name:
         return ""
+    bracket = _bracket_only_media_title(name)
+    if bracket:
+        return _norm_spaces(bracket)
+    name = _strip_leading_bracket_groups(name)
+    name = _DOMAIN_RE.sub(" ", name)
     name = re.sub(r"[\(\[（【]\s*(?:19|20)\d{2}\s*[\)\]）】]", "", name)
     name = re.sub(r"(?i)\s*(?:season[ ._-]*\d+|s\d{1,2}|第\s*[0-9一二三四五六七八九十]+\s*季)$", "", name)
     # 目录名里带年份/质量标记时，截掉标记后面的部分（例如「星际穿越 2014 1080p」）
@@ -700,28 +923,50 @@ def _parse_nfo_file(path: str) -> dict[str, Any]:
     return out
 
 
+def _existing_file_ci(directory: str, filename: str) -> str:
+    """大小写不敏感地查找目录下的文件（fnOS/Linux 默认区分大小写）。"""
+    if not directory:
+        return ""
+    direct = os.path.join(directory, filename)
+    if os.path.isfile(direct):
+        return direct
+    target = filename.casefold()
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_file() and entry.name.casefold() == target:
+                    return entry.path
+    except OSError:
+        pass
+    return ""
+
+
 def read_nfo_for(media_path: str) -> dict[str, Any]:
     """读取同名 NFO / movie.nfo / tvshow.nfo，合并为提示信息。"""
     directory = os.path.dirname(media_path) or "."
     stem = os.path.splitext(os.path.basename(media_path))[0]
     merged: dict[str, Any] = {}
-    candidates = [os.path.join(directory, stem + ".nfo")]
-    # 剧集目录中常见的 season.nfo / tvshow.nfo
     parent = os.path.dirname(directory)
-    candidates += [
-        os.path.join(directory, "tvshow.nfo"),
-        os.path.join(parent, "tvshow.nfo") if parent else "",
-        os.path.join(directory, "movie.nfo"),
+    candidates = [
+        _existing_file_ci(directory, stem + ".nfo"),
+        _existing_file_ci(directory, "tvshow.nfo"),
+        _existing_file_ci(parent, "tvshow.nfo"),
+        _existing_file_ci(directory, "movie.nfo"),
+        _existing_file_ci(directory, "season.nfo"),
     ]
     # 对电视剧：tvshow 提供剧名/年份，单集 nfo 提供集标题/季集
     episode_nfo: dict[str, Any] = {}
     tvshow_nfo: dict[str, Any] = {}
     movie_nfo: dict[str, Any] = {}
+    season_nfo: dict[str, Any] = {}
     seen: set[str] = set()
     for cand in candidates:
-        if not cand or cand in seen or not os.path.isfile(cand) or not gateway.can_access(cand):
+        if not cand or not os.path.isfile(cand) or not gateway.can_access(cand):
             continue
-        seen.add(cand)
+        norm_cand = os.path.normcase(os.path.realpath(cand))
+        if norm_cand in seen:
+            continue
+        seen.add(norm_cand)
         data = _parse_nfo_file(cand)
         if not data:
             continue
@@ -730,13 +975,20 @@ def read_nfo_for(media_path: str) -> dict[str, Any]:
             tvshow_nfo.update(data)
         elif base == "movie.nfo":
             movie_nfo.update(data)
+        elif base == "season.nfo":
+            season_nfo.update(data)
         else:
             episode_nfo.update(data)
+    merged.update(season_nfo)
     merged.update(tvshow_nfo)
     merged.update(movie_nfo)
     # 同名 nfo：可能是单集信息（带 season/episode/showtitle），也可能是电影信息（带 title/originaltitle）
     is_episode = bool(episode_nfo and (episode_nfo.get("is_tv") or tvshow_nfo))
-    showtitle = episode_nfo.get("showtitle") or tvshow_nfo.get("title") or merged.get("title")
+    if season_nfo and ("season" in season_nfo or season_nfo.get("is_tv")):
+        is_episode = True
+    showtitle = episode_nfo.get("showtitle") or tvshow_nfo.get("title")
+    if not showtitle and not season_nfo:
+        showtitle = merged.get("title")
     for key in ("season", "episode", "title", "aired"):
         if key in episode_nfo:
             merged[key] = episode_nfo[key]

@@ -12,7 +12,7 @@ from ..httpclient import NetworkError
 from ..matcher import Candidate
 from ..parser import MediaInfo
 from ..util import clean_text, normalize_lang, parse_count
-from .base import DownloadResult, Provider, ProviderContext, ProviderError
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
 
 
 class SubHDProvider(Provider):
@@ -262,9 +262,29 @@ class SubHDProvider(Provider):
             })
         return cards
 
+    def _candidate_from_card(self, c: dict[str, Any]) -> Candidate:
+        language = c["language"]
+        labels = "/".join(c["lang_labels"])
+        note = " ".join(x for x in (c["source_label"], c["date"], ("下载 " + str(c["downloads"])) if c["downloads"] else "") if x)
+        return Candidate(
+            provider=self.id,
+            uid=f"subhd:{c['sid']}",
+            title=c["title"],
+            release_name=c["release"] or c["title"],
+            release_names=[r for r in (c["release"], c["title"]) if r],
+            language=language,
+            language_label=labels or language,
+            fmt=c["fmt"],
+            page_url=self._client_with_cookie().url(f"/a/{c['sid']}"),
+            downloads=c["downloads"],
+            uploader=c["uploader"],
+            note=note[:200],
+            ref={"sid": c["sid"]},
+        )
+
     def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
         self._ensure_login()
-        titles = media.search_titles(prefer="cjk")[:3]
+        titles = media.search_titles(prefer="cjk")[:4]
         if not titles:
             return []
         wanted = set(ctx.languages)
@@ -274,7 +294,7 @@ class SubHDProvider(Provider):
                 return True
             return language == "zh-Bi" and ("zh-Hans" in wanted or "zh-Hant" in wanted)
 
-        cards: list[dict[str, Any]] = []
+        out: list[Candidate] = []
         seen_ids: set[str] = set()
         last_err: ProviderError | None = None
         for title in titles:
@@ -283,48 +303,30 @@ class SubHDProvider(Provider):
                 season = media.season if media.season is not None else 1
                 keywords.append(f"{title} S{season:02d}E{media.episode:02d}")
             keywords.append(title)
-            got: list[dict[str, Any]] = []
+            title_hit = False
             for kw in keywords:
                 try:
                     page = self._search_page(kw)
                 except ProviderError as exc:
                     last_err = exc
                     continue
+                got: list[dict[str, Any]] = []
                 for card in self._parse_cards(page):
                     if card["sid"] in seen_ids or not lang_ok(card["language"]):
                         continue
                     seen_ids.add(card["sid"])
                     got.append(card)
-                if got:
+                if not got:
+                    continue
+                trial = [self._candidate_from_card(c) for c in got]
+                if has_usable_candidate(media, trial, ctx.languages):
+                    out = trial
+                    title_hit = True
                     break
-            if got:
-                cards = got
+            if title_hit:
                 break
-        if not cards and last_err is not None:
+        if not out and last_err is not None:
             raise last_err
-
-        out: list[Candidate] = []
-        for c in cards:
-            language = c["language"]
-            if not lang_ok(language):
-                continue
-            labels = "/".join(c["lang_labels"])
-            note = " ".join(x for x in (c["source_label"], c["date"], ("下载 " + str(c["downloads"])) if c["downloads"] else "") if x)
-            out.append(Candidate(
-                provider=self.id,
-                uid=f"subhd:{c['sid']}",
-                title=c["title"],
-                release_name=c["release"] or c["title"],
-                release_names=[r for r in (c["release"], c["title"]) if r],
-                language=language,
-                language_label=labels or language,
-                fmt=c["fmt"],
-                page_url=self._client_with_cookie().url(f"/a/{c['sid']}"),
-                downloads=c["downloads"],
-                uploader=c["uploader"],
-                note=note[:200],
-                ref={"sid": c["sid"]},
-            ))
         return out
 
     def download(self, cand: Candidate) -> DownloadResult:

@@ -11,7 +11,7 @@ from ..httpclient import NetworkError
 from ..matcher import Candidate, title_similarity
 from ..parser import MediaInfo
 from ..util import clean_text, normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
 
 _SUFFIX_LANG = {
     "en": "en", "eng": "en", "zh-cn": "zh-Hans", "zh": "zh-Hans", "chs": "zh-Hans", "zh-hans": "zh-Hans",
@@ -26,13 +26,13 @@ class SubtitleCatProvider(Provider):
     rate_limit = 1.2
 
     def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
-        titles = media.search_titles(prefer="latin")[:3]
+        titles = media.search_titles(prefer="latin")[:4]
         if not titles:
             return []
         # 主标题无结果（或返回的候选都被过滤）时，自动用备选标题/别名重试
         for query in titles:
             found = self._search_title(query, media, ctx, titles)
-            if found:
+            if found and has_usable_candidate(media, found, ctx.languages):
                 return found
         return []
 

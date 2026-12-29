@@ -8,7 +8,7 @@ from ..httpclient import NetworkError
 from ..matcher import Candidate
 from ..parser import MediaInfo
 from ..util import normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
 
 
 class AssrtProvider(Provider):
@@ -29,52 +29,7 @@ class AssrtProvider(Provider):
             raise ProviderError("ASSRT API 配额超限（每分钟 20 次），请稍后再试", kind="blocked", retryable=True)
         raise ProviderError(f"ASSRT {what}失败：{msg or ('status=' + str(status))}", kind="error")
 
-    def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
-        token = self.cfg("token")
-        if not token:
-            raise ProviderError("请填写 API Token", kind="config")
-        titles = media.search_titles(prefer="cjk")[:3]
-        if not titles:
-            return []
-        queries: list[tuple[str, bool]] = []
-        if media.is_tv and media.episode is not None:
-            season = media.season if media.season is not None else 1
-            for t in titles[:2]:
-                queries.append((f"{t} S{season:02d}E{media.episode:02d}", True))
-                queries.append((t, False))
-        else:
-            for t in titles[:3]:
-                queries.append((t, False))
-
-        subs: list[dict[str, Any]] = []
-        last_err: ProviderError | None = None
-        for q, is_episode_query in queries:
-            if len(q.strip()) < 2:
-                continue
-            params: dict[str, Any] = {"token": token, "q": q, "cnt": 15, "pos": 0}
-            if is_episode_query and media.is_tv:
-                params["is_file"] = 1
-            try:
-                resp = self.client().request("GET", "/v1/sub/search", params=params)
-            except NetworkError as exc:
-                last_err = ProviderError(str(exc), kind="network", retryable=True)
-                continue
-            if resp.status >= 500:
-                last_err = ProviderError(f"ASSRT 服务暂时不可用（HTTP {resp.status}）", kind="network", retryable=True)
-                continue
-            try:
-                data = resp.json()
-            except NetworkError as exc:
-                raise ProviderError("ASSRT 返回格式异常", kind="parse") from exc
-            self._check_status(data, resp.status, "搜索")
-            found = ((data.get("sub") or {}).get("subs") or []) if isinstance(data, dict) else []
-            if found:
-                subs = found
-                break
-        if not subs and last_err is not None:
-            raise last_err
-
-        wanted = set(ctx.languages)
+    def _build_candidates(self, subs: list[Any], wanted: set[str]) -> list[Candidate]:
         out: list[Candidate] = []
         for sub in subs:
             if not isinstance(sub, dict):
@@ -102,6 +57,10 @@ class AssrtProvider(Provider):
                 fmt = "sup"
             release_site = str(sub.get("release_site") or "")
             note_parts = [x for x in (release_site, subtype, str(sub.get("upload_time") or "")[:10]) if x]
+            try:
+                downloads = max(0, int(sub.get("vote_score") or 0)) * 20
+            except (TypeError, ValueError):
+                downloads = 0
             out.append(Candidate(
                 provider=self.id,
                 uid=f"assrt:{sub_id}",
@@ -112,11 +71,59 @@ class AssrtProvider(Provider):
                 language_label=desc or language,
                 fmt=fmt,
                 page_url=f"https://assrt.net/xml/sub/{str(sub_id)[:3]}/{sub_id}.xml",
-                downloads=max(0, int(sub.get("vote_score") or 0)) * 20,
+                downloads=downloads,
                 note=" / ".join(note_parts)[:180],
                 ref={"id": sub_id},
             ))
         return out
+
+    def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
+        token = self.cfg("token")
+        if not token:
+            raise ProviderError("请填写 API Token", kind="config")
+        titles = media.search_titles(prefer="cjk")[:4]
+        if not titles:
+            return []
+        queries: list[tuple[str, bool]] = []
+        if media.is_tv and media.episode is not None:
+            season = media.season if media.season is not None else 1
+            for t in titles[:3]:
+                queries.append((f"{t} S{season:02d}E{media.episode:02d}", True))
+                queries.append((t, False))
+        else:
+            for t in titles[:4]:
+                queries.append((t, False))
+
+        wanted = set(ctx.languages)
+        last_err: ProviderError | None = None
+        for q, is_episode_query in queries:
+            if len(q.strip()) < 2:
+                continue
+            params: dict[str, Any] = {"token": token, "q": q, "cnt": 15, "pos": 0}
+            if is_episode_query and media.is_tv:
+                params["is_file"] = 1
+            try:
+                resp = self.client().request("GET", "/v1/sub/search", params=params)
+            except NetworkError as exc:
+                last_err = ProviderError(str(exc), kind="network", retryable=True)
+                continue
+            if resp.status >= 500:
+                last_err = ProviderError(f"ASSRT 服务暂时不可用（HTTP {resp.status}）", kind="network", retryable=True)
+                continue
+            try:
+                data = resp.json()
+            except NetworkError as exc:
+                raise ProviderError("ASSRT 返回格式异常", kind="parse") from exc
+            self._check_status(data, resp.status, "搜索")
+            found = ((data.get("sub") or {}).get("subs") or []) if isinstance(data, dict) else []
+            if not found:
+                continue
+            trial = self._build_candidates(found, wanted)
+            if has_usable_candidate(media, trial, ctx.languages):
+                return trial
+        if last_err is not None:
+            raise last_err
+        return []
 
     @staticmethod
     def _lang_of(desc: str, langlist: dict[str, Any]) -> str:

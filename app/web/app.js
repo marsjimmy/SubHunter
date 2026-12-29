@@ -267,7 +267,7 @@
     const st = state.stats;
     if (!st) return;
     const v = $("#versionText");
-    if (v) v.textContent = `v${st.version || "1.0.7"}`;
+    if (v) v.textContent = `v${st.version || "1.0.8"}`;
     const badge = $("#navPendingBadge");
     const pending = (st.counts && st.counts.pending) || 0;
     if (pending > 0) {
@@ -1414,13 +1414,6 @@
               <div class="si-ctrl wide"><input type="password" data-setting="fnos_password" value="${esc(d.fnos_password || "")}" placeholder="${meta.settings.fnos_password ? "已设置，留空保留原值" : "飞牛影视管理员密码"}" autocomplete="new-password"></div>
             </div>
             ${numItem("fnos_refresh_debounce_seconds", "刷新合并等待（秒）", "连续下载多集字幕时合并为一次刷新，设为 0 立即刷新。", 0, 600)}
-            <div class="set-item">
-              <div class="si-text"><div class="si-title">签名参数（高级）</div><div class="si-desc">默认值对应常见影视版本；若提示签名失败，可从飞牛影视前端脚本中更新。</div></div>
-            </div>
-            <div class="tmdb-settings">
-              <input type="text" aria-label="飞牛影视签名 secret" data-setting="fnos_secret" value="${esc(d.fnos_secret || "")}" placeholder="secret_string">
-              <input type="text" aria-label="飞牛影视签名 api_key" data-setting="fnos_api_key" value="${esc(d.fnos_api_key || "")}" placeholder="api_key">
-            </div>
             <div class="set-item">
               <div class="si-text"><div class="si-desc">可直接测试当前填写的账号，无需先保存；会列出飞牛影视中的媒体库及目录。</div></div>
               <div class="si-ctrl" style="width:auto"><button class="btn btn-sm" type="button" data-action="settings-fnos-test">测试连接</button></div>

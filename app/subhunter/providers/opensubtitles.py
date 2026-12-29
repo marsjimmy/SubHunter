@@ -9,7 +9,7 @@ from typing import Any
 
 from .. import __version__
 from ..httpclient import NetworkError
-from ..matcher import Candidate
+from ..matcher import Candidate, title_similarity
 from ..parser import MediaInfo
 from ..util import normalize_lang
 from .base import DownloadResult, Provider, ProviderContext, ProviderError
@@ -104,7 +104,7 @@ class OpenSubtitlesProvider(Provider):
             except ProviderError:
                 # 搜索不强制依赖登录，下载时再报错；但把登录失败抛出更利于发现问题
                 raise
-        titles = media.search_titles(prefer="latin")[:3]
+        titles = media.search_titles(prefer="latin")[:4]
         if not titles:
             return []
         for title in titles:
@@ -151,15 +151,18 @@ class OpenSubtitlesProvider(Provider):
                     raise ProviderError("OpenSubtitles 返回格式异常", kind="parse") from exc
                 items = data.get("data") if isinstance(data, dict) else None
                 if isinstance(items, list) and items:
-                    found = self._parse_items(items, ctx)
+                    found = self._parse_items(items, ctx, media)
                     if found:
                         return found
         return []
 
-    def _parse_items(self, items: list[Any], ctx: ProviderContext) -> list[Candidate]:
+    def _parse_items(self, items: list[Any], ctx: ProviderContext, media: MediaInfo | None = None) -> list[Candidate]:
         wanted = set(ctx.languages)
         out: list[Candidate] = []
         seen_uids: set[str] = set()
+        media_titles = []
+        if media is not None:
+            media_titles = [t for t in [media.title, media.alt_title, *(media.aliases or [])] if t]
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -179,6 +182,17 @@ class OpenSubtitlesProvider(Provider):
             language = _OS_TO_INTERNAL.get(os_lang) or normalize_lang(os_lang)
             release = str(attrs.get("release") or "")
             release_full = f"{release} {file_name}"
+            cand_title = str(fd.get("title") or fd.get("movie_name") or attrs.get("movie_name") or "")
+            if media_titles:
+                best_sim = max(
+                    (title_similarity(t, cand_title) for t in media_titles if t),
+                    default=0.0,
+                )
+                for probe in (release, file_name):
+                    if probe:
+                        best_sim = max(best_sim, max(title_similarity(t, probe) for t in media_titles))
+                if best_sim < 0.5:
+                    continue
             # 双语识别
             if re.search(r"(?i)双语|雙語|bilingual|chs[&._-]?eng|简英|繁英|中英", release_full + " " + str(attrs.get("comments") or "")):
                 language = "zh-Bi"
@@ -195,7 +209,7 @@ class OpenSubtitlesProvider(Provider):
             out.append(Candidate(
                 provider=self.id,
                 uid=uid,
-                title=str(fd.get("title") or fd.get("movie_name") or attrs.get("movie_name") or ""),
+                title=cand_title,
                 release_name=release or file_name,
                 release_names=[x for x in (release, file_name) if x],
                 language=language,

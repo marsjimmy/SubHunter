@@ -211,6 +211,105 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(covered_languages(langs2, plain2, ["zh-Hans", "en"]), {"zh-Hans", "en"})
 
 
+class MediaRecognitionRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="subhunter_parse_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_bare_episode_in_season_folder(self):
+        info = parse_media_name("01.mkv", parent_dir="/media/怪奇物语 (2016)/Season 01")
+        self.assertTrue(info.is_tv)
+        self.assertEqual((info.season, info.episode), (1, 1))
+        self.assertEqual(info.title, "怪奇物语")
+        self.assertEqual(info.year, 2016)
+
+    def test_episode_word_and_chinese_numeral(self):
+        info = parse_media_name("Episode 03.mkv", parent_dir="/media/Show Name/Season 01")
+        self.assertTrue(info.is_tv)
+        self.assertEqual((info.season, info.episode), (1, 3))
+        self.assertEqual(info.title, "Show Name")
+        info2 = parse_media_name("三体.第三集.1080p.mkv", parent_dir="/media/三体 (2023)")
+        self.assertTrue(info2.is_tv)
+        self.assertEqual((info2.season, info2.episode), (1, 3))
+        self.assertEqual(info2.title, "三体")
+
+    def test_anime_bracket_title_cleanup(self):
+        info = parse_media_name("[SubGroup][葬送的芙莉莲][01][1080p].mkv", parent_dir="/media/动漫")
+        self.assertTrue(info.is_tv)
+        self.assertEqual((info.season, info.episode), (1, 1))
+        self.assertEqual(info.title, "葬送的芙莉莲")
+        self.assertEqual(info.group_name, "SubGroup")
+        info2 = parse_media_name("[Group][Title][S01E01][1080p].mkv", parent_dir="/media/动漫")
+        self.assertEqual(info2.title, "Title")
+        self.assertEqual((info2.season, info2.episode), (1, 1))
+
+    def test_movie_titles_with_numbers_are_not_misclassified_as_tv(self):
+        info = parse_media_name("Apollo 13.mkv", parent_dir="/media/电影/阿波罗13")
+        self.assertFalse(info.is_tv)
+        info2 = parse_media_name("Catch-22.mkv", parent_dir="/media/电影/Catch 22")
+        self.assertFalse(info2.is_tv)
+        info3 = parse_media_name("[Group] Catch-22 [1080p].mkv", parent_dir="/media/电影")
+        self.assertFalse(info3.is_tv)
+        self.assertIn("Catch", info3.title)
+
+    def test_compact_dash_episode_and_leading_group(self):
+        info = parse_media_name("Show-01.mkv", parent_dir="/media/MyShow/Season 01")
+        self.assertTrue(info.is_tv)
+        self.assertEqual((info.season, info.episode), (1, 1))
+        self.assertEqual(info.title, "Show")
+        info2 = parse_media_name("[Group] Show - 02 [1080p].mkv", parent_dir="/media/Show/Season 1")
+        self.assertEqual(info2.title, "Show")
+        self.assertEqual(info2.episode, 2)
+
+    def test_numeric_movie_title_year_and_parent_year(self):
+        info = parse_media_name("1917.2019.1080p.BluRay.mkv", parent_dir="/media/电影")
+        self.assertFalse(info.is_tv)
+        self.assertEqual(info.title, "1917")
+        self.assertEqual(info.year, 2019)
+        info2 = parse_media_name("2012.2009.1080p.mkv", parent_dir="/media/电影")
+        self.assertEqual(info2.title, "2012")
+        self.assertEqual(info2.year, 2009)
+        info3 = parse_media_name("Interstellar.mkv", parent_dir="/media/电影/星际穿越 (2014)")
+        self.assertEqual(info3.title, "Interstellar")
+        self.assertEqual(info3.year, 2014)
+        self.assertIn("星际穿越", [info3.alt_title, *info3.aliases])
+
+    def test_domain_and_website_cleanup(self):
+        info = parse_media_name("The.Movie.www.site.com.1080p.mkv", parent_dir="/media/movies")
+        self.assertEqual(info.title, "The Movie")
+        info2 = parse_media_name("Watch.Me.2024.1080p.WEB-DL.mkv", parent_dir="/media/movies")
+        self.assertEqual(info2.title, "Watch Me")
+        self.assertEqual(info2.year, 2024)
+
+    def test_nfo_case_insensitive_and_extra_video_ext(self):
+        show = os.path.join(self.tmp, "怪奇物语 (2016)")
+        season = os.path.join(show, "Season 01")
+        os.makedirs(season)
+        media = os.path.join(season, "01.mkv")
+        open(media, "wb").close()
+        with open(os.path.join(show, "TVSHOW.NFO"), "w", encoding="utf-8") as fh:
+            fh.write("<tvshow><title>怪奇物语</title><year>2016</year></tvshow>")
+        info = build_media_info(media)
+        self.assertTrue(info.is_tv)
+        self.assertEqual(info.title, "怪奇物语")
+        self.assertEqual((info.season, info.episode), (1, 1))
+
+        movie_dir = os.path.join(self.tmp, "Movie Folder")
+        os.makedirs(movie_dir)
+        movie = os.path.join(movie_dir, "Inception.2010.mkv")
+        open(movie, "wb").close()
+        with open(os.path.join(movie_dir, "MOVIE.NFO"), "w", encoding="utf-8") as fh:
+            fh.write("<movie><title>盗梦空间</title><originaltitle>Inception</originaltitle><year>2010</year></movie>")
+        minfo = build_media_info(movie)
+        self.assertEqual(minfo.title, "Inception")
+        self.assertIn("盗梦空间", minfo.search_titles(prefer="cjk"))
+        from subhunter.parser import media_kind
+        self.assertEqual(media_kind("recording.m2t"), "video")
+        self.assertEqual(media_kind("clip.3gpp2"), "video")
+
+
 class UtilTests(unittest.TestCase):
     def test_normalize_lang_no_false_positive(self):
         self.assertEqual(normalize_lang("Dutch"), "other")
@@ -903,7 +1002,7 @@ class ServerApiTests(EngineTestBase):
         code, data = self.call("GET", "/api/health")
         self.assertEqual(code, 200)
         self.assertEqual(data["app"], "SubHunter")
-        self.assertEqual(data["version"], "1.0.7")
+        self.assertEqual(data["version"], "1.0.8")
 
         # 静态页面
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=10) as resp:
@@ -1483,6 +1582,142 @@ class ProviderMultiTitleTests(unittest.TestCase):
         self.assertEqual(len(out), 1)
 
 
+class ProviderAliasFallbackRegressionTests(unittest.TestCase):
+    def setUp(self):
+        from subhunter.parser import MediaInfo
+        self.media = MediaInfo(
+            title="三体", aliases=["Three-Body"], year=2023, season=1, episode=1, is_tv=True,
+        )
+
+    @staticmethod
+    def _resp(text="", status=200, payload=None):
+        r = mock.Mock()
+        r.status = status
+        r.text = text
+        r.data = text.encode("utf-8") if isinstance(text, str) else b""
+        r.json.return_value = payload if payload is not None else {}
+        return r
+
+    def test_subhd_retries_alias_when_first_cards_rejected(self):
+        from subhunter.providers.subhd import SubHDProvider
+        p = SubHDProvider({"enabled": True}, "", 5)
+        p.limiter = mock.Mock()
+        searched = []
+        bad_card = {
+            "sid": "bad", "title": "Other Show", "release": "Other.Show.S01E01",
+            "language": "zh-Hans", "lang_labels": ["简体中文"], "fmt": "srt",
+            "downloads": 1, "uploader": "u", "date": "", "source_label": "",
+        }
+        good_card = {
+            "sid": "good", "title": "Three-Body", "release": "Three-Body.S01E01",
+            "language": "zh-Hans", "lang_labels": ["简体中文"], "fmt": "srt",
+            "downloads": 10, "uploader": "u", "date": "", "source_label": "",
+        }
+
+        def fake_search(kw):
+            searched.append(kw)
+            if kw == "Three-Body S01E01":
+                return "GOOD"
+            return "BAD"
+
+        fake_client = mock.Mock()
+        fake_client.url.side_effect = lambda u: "https://subhd.example" + u
+        with mock.patch.object(p, "_ensure_login"), \
+             mock.patch.object(p, "_client_with_cookie", return_value=fake_client), \
+             mock.patch.object(p, "_search_page", side_effect=fake_search), \
+             mock.patch.object(p, "_parse_cards", side_effect=lambda text: [good_card] if text == "GOOD" else [bad_card]):
+            out = p.search(self.media, ProviderContext(languages=["zh-Hans"]))
+        self.assertIn("Three-Body S01E01", searched)
+        self.assertEqual([c.uid for c in out], ["subhd:good"])
+
+    def test_assrt_retries_alias_when_first_language_rejected(self):
+        from subhunter.providers.assrt import AssrtProvider
+        p = AssrtProvider({"enabled": True, "token": "T"}, "", 5)
+        p.limiter = mock.Mock()
+        calls = []
+        bad = {"id": 1, "native_name": "Other Show", "videoname": "Other.Show.S01E01",
+               "subtype": "srt", "lang": {"desc": "简体中文", "langlist": {"langchs": True}}}
+        good = {"id": 2, "native_name": "Three-Body", "videoname": "Three-Body.S01E01",
+                "subtype": "srt", "lang": {"desc": "简体中文", "langlist": {"langchs": True}}}
+
+        def fake_request(method, path, params=None, **kw):
+            calls.append(params.get("q"))
+            if params.get("q") == "Three-Body S01E01":
+                return self._resp(payload={"status": 0, "sub": {"subs": [good]}})
+            if params.get("q") == "三体 S01E01":
+                return self._resp(payload={"status": 0, "sub": {"subs": [bad]}})
+            return self._resp(payload={"status": 0, "sub": {"subs": []}})
+
+        fake_client = mock.Mock()
+        fake_client.request.side_effect = fake_request
+        with mock.patch.object(p, "client", return_value=fake_client):
+            out = p.search(self.media, ProviderContext(languages=["zh-Hans"]))
+        self.assertIn("Three-Body S01E01", calls)
+        self.assertEqual([c.uid for c in out], ["assrt:2"])
+
+    def test_opensubtitles_ignores_unrelated_title_and_tries_alias(self):
+        from subhunter.providers.opensubtitles import OpenSubtitlesProvider
+        p = OpenSubtitlesProvider({"enabled": True, "api_key": "KEY"}, "", 5)
+        p.limiter = mock.Mock()
+        calls = []
+        bad = {
+            "id": "1",
+            "attributes": {
+                "language": "zh-cn", "release": "Other.Show.2023.1080p",
+                "files": [{"file_id": 11, "file_name": "Other.Show.zh.srt"}],
+                "feature_details": {"title": "Other Show", "feature_type": "movie"}, "feature_type": "movie",
+            },
+        }
+        good = {
+            "id": "2",
+            "attributes": {
+                "language": "zh-cn", "release": "三体.2023.1080p",
+                "files": [{"file_id": 22, "file_name": "三体.zh.srt"}],
+                "feature_details": {"title": "三体", "feature_type": "movie"}, "feature_type": "movie",
+            },
+        }
+
+        def fake_request(method, path, params=None, **kw):
+            calls.append((params.get("query"), params.get("year")))
+            if params.get("query") == "三体" and params.get("year"):
+                return self._resp(payload={"data": [good]})
+            if params.get("query") == "Three-Body":
+                return self._resp(payload={"data": [bad]})
+            return self._resp(payload={"data": []})
+
+        fake_client = mock.Mock()
+        fake_client.request.side_effect = fake_request
+        with mock.patch.object(p, "client", return_value=fake_client):
+            from subhunter.parser import MediaInfo
+            media = MediaInfo(title="三体", aliases=["Three-Body"], year=2023)
+            out = p.search(media, ProviderContext(languages=["zh-Hans"]))
+        self.assertIn(("三体", 2023), calls)
+        self.assertEqual([c.uid for c in out], ["opensubtitles:22"])
+
+    def test_zimuku_retries_alias_when_entries_all_filtered(self):
+        from subhunter.providers.zimuku import ZimukuProvider
+        p = ZimukuProvider({"enabled": True}, "", 5)
+        p.limiter = mock.Mock()
+        calls = []
+
+        def fake_get_html(path):
+            calls.append(path)
+            if path.startswith("/detail/"):
+                return "<title>Three-Body S01E01</title>", "https://zimuku.example" + path
+            if "Three-Body" in path:
+                return "<html>FOUND</html>", "https://zimuku.example" + path
+            return "<html>EMPTY</html>", "https://zimuku.example" + path
+
+        def fake_parse_search(text):
+            return [("/detail/bad.html", "Complete Other Show")] if "FOUND" in text else []
+
+        with mock.patch.object(p, "_get_html", side_effect=fake_get_html), \
+             mock.patch.object(p, "_parse_search", side_effect=fake_parse_search):
+            out = p.search(self.media, ProviderContext(languages=["zh-Hans"]))
+        self.assertEqual(out, [])
+        self.assertTrue(any("Three-Body" in c for c in calls if c.startswith("/search")))
+
+
 class TMDBMetadataTests(unittest.TestCase):
     def test_v3_search_and_alias_result(self):
         from subhunter.metadata import tmdb_lookup_aliases
@@ -1770,6 +2005,37 @@ class FnMediaSignatureTests(unittest.TestCase):
         o = hashlib.md5(body_text.encode("utf-8")).hexdigest()
         sign = hashlib.md5(f"S_/v/api/v1/mdb/scan/g1_1_2_{o}_K".encode("utf-8")).hexdigest()
         self.assertIn(f"sign={sign}", header)
+
+    def test_client_auth_retry_stops_after_one_attempt(self):
+        from subhunter.fnos_media import FnMediaClient, FnMediaError
+        client = FnMediaClient({
+            "fnos_username": "u", "fnos_password": "p",
+            "fnos_base_url": "http://127.0.0.1:8005",
+        })
+        logins = []
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b'{"code": -2, "msg": "expired"}'
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                return FakeResp()
+
+        client._opener = FakeOpener()
+        def fake_login():
+            logins.append(1)
+            client.token = "tok"
+            return "tok"
+        client.login = fake_login
+        with self.assertRaises(FnMediaError) as ctx:
+            client.list_libraries()
+        self.assertIn("认证失败", ctx.exception.message)
+        self.assertLessEqual(len(logins), 2)
 
     def test_library_dir_matching(self):
         from subhunter.fnos_media import directory_in_library, library_dirs

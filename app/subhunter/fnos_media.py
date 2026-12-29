@@ -160,6 +160,7 @@ class FnMediaClient:
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
         auth: bool = True,
+        _auth_retried: bool = False,
     ) -> Any:
         method_up = method.upper()
         body_text = ""
@@ -205,11 +206,17 @@ class FnMediaClient:
         if not isinstance(parsed, dict):
             raise FnMediaError("飞牛影视返回格式异常")
         code = parsed.get("code")
+        if isinstance(code, str) and code.strip() in ("0", "-2"):
+            code = int(code.strip())
         if code == -2 and auth:
-            # 登录态失效时重新登录并重试一次
+            # 登录态失效时重新登录并仅重试一次，避免接口持续返回 -2 时无限递归
+            if _auth_retried:
+                raise FnMediaError("飞牛影视认证失败，请检查管理员账号和密码", code=code)
             self.token = ""
             self.login()
-            return self._raw_request(method_up, path, params=params, body=body, auth=auth)
+            return self._raw_request(
+                method_up, path, params=params, body=body, auth=auth, _auth_retried=True,
+            )
         if code not in (0, None):
             message = parsed.get("msg") or parsed.get("message") or f"接口错误 code={code}"
             raise FnMediaError(str(message), code=code)
@@ -351,7 +358,11 @@ class FnMediaLinker:
                 return
             dirs = sorted(self._pending)
             self._pending.clear()
-        self._flush_dirs(dirs)
+        if dirs:
+            try:
+                self._flush_dirs(dirs)
+            except Exception as exc:
+                self._log("warn", f"飞牛影视联动刷新异常：{exc}")
 
     def flush_now(self) -> None:
         """立即刷新所有等待中的目录（主要用于测试或退出前）。"""
@@ -365,7 +376,10 @@ class FnMediaLinker:
             dirs = sorted(self._pending)
             self._pending.clear()
         if dirs:
-            self._flush_dirs(dirs)
+            try:
+                self._flush_dirs(dirs)
+            except Exception as exc:
+                self._log("warn", f"飞牛影视联动刷新异常：{exc}")
 
     def _flush_dirs(self, dirs: list[str]) -> None:
         if not dirs:

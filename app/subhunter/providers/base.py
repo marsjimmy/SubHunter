@@ -123,3 +123,16 @@ class Provider:
     @staticmethod
     def safe_time() -> float:
         return time.time()
+
+def has_usable_candidate(media: MediaInfo, candidates: list[Candidate], languages: list[str]) -> bool:
+    """至少有一个候选能通过引擎匹配规则时才算搜索命中，否则继续尝试别名。"""
+    if not candidates:
+        return False
+    from ..matcher import score_candidate
+    for cand in candidates:
+        try:
+            if score_candidate(media, cand, languages).score >= 0:
+                return True
+        except Exception:
+            continue
+    return False

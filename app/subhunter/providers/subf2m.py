@@ -10,7 +10,7 @@ from ..httpclient import NetworkError
 from ..matcher import Candidate, title_similarity
 from ..parser import MediaInfo
 from ..util import clean_text, normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
 
 _ORDINALS = {
     1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth", 6: "sixth", 7: "seventh",
@@ -83,16 +83,14 @@ class Subf2mProvider(Provider):
         if media.is_tv:
             season = media.season if media.season is not None else 1
             ordinal = _ORDINALS.get(season, f"Season {season}")
-            for t in base_titles[:2]:
+            for t in base_titles[:4]:
                 queries.append(f"{t} {ordinal} season")
             if season > 20:
                 queries.append(f"{base_titles[0]} Season {season}")
         else:
-            for t in base_titles[:2]:
+            for t in base_titles[:4]:
                 queries.append(t)
 
-        target_slug = None
-        target_entry = None
         for query in queries:
             try:
                 entries = self._search_entries(query)
@@ -103,18 +101,18 @@ class Subf2mProvider(Provider):
             if not entries:
                 continue
             best = self._pick_entry(entries, media)
-            if best:
-                target_slug, target_entry = best
-                break
-        if not target_slug or not target_entry:
-            return []
-
-        # 抓取影片/季页面
-        try:
-            page = self.ensure_ok(self.get(target_entry["path"]), "Subf2m 获取字幕列表")
-        except NetworkError as exc:
-            raise ProviderError(str(exc), kind="network", retryable=True) from exc
-        return self._parse_items(page.text, target_entry, media, ctx)
+            if not best:
+                continue
+            target_slug, target_entry = best
+            # 抓取影片/季页面
+            try:
+                page = self.ensure_ok(self.get(target_entry["path"]), "Subf2m 获取字幕列表")
+            except NetworkError as exc:
+                raise ProviderError(str(exc), kind="network", retryable=True) from exc
+            found = self._parse_items(page.text, target_entry, media, ctx)
+            if found and has_usable_candidate(media, found, ctx.languages):
+                return found
+        return []
 
     def _pick_entry(self, entries: list[dict[str, Any]], media: MediaInfo) -> tuple[str, dict[str, Any]] | None:
         titles = media.search_titles(prefer="latin") or media.search_titles()

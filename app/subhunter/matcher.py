@@ -90,7 +90,14 @@ def title_similarity(a: str, b: str) -> float:
     ta = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", na))
     tb = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", nb))
     jac = len(ta & tb) / max(len(ta | tb), 1) if (ta and tb) else 0.0
-    return max(seq, jac * 1.05)  # 轻微提升分词重叠
+    result = max(seq, jac * 1.05)  # 轻微提升分词重叠
+    # 纯英文标题正常应至少共享一个单词；完全没有共同词时，字符级偶然相似不能算匹配
+    if re.fullmatch(r"[a-z0-9 ]+", na) and re.fullmatch(r"[a-z0-9 ]+", nb):
+        words_a = set(re.findall(r"[a-z0-9]+", str(a or "").lower()))
+        words_b = set(re.findall(r"[a-z0-9]+", str(b or "").lower()))
+        if words_a and words_b and not (words_a & words_b) and seq < 0.8:
+            result = min(result, seq * 0.6)
+    return result
 
 
 def _lang_rank(lang: str, languages: list[str]) -> tuple[int, bool]:
