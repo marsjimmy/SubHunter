@@ -513,7 +513,7 @@ def validate_and_normalize(data: bytes, fmt: str, to_utf8: bool = True) -> bytes
     fmt_guess = fmt or "srt"
     if fmt_guess == "srt":
         if "-->" not in text:
-            raise SubtitleError("SRT 字幕格式校验失败（缺少时间轴 --> ）")
+            raise SubtitleError("SRT 字幕格式校验失败（缺少时间轴 -->）")
     elif fmt_guess in ("ass", "ssa"):
         if "[events]" not in low and "dialogue:" not in low:
             raise SubtitleError("ASS/SSA 字幕格式校验失败（缺少 [Events]/Dialogue）")
