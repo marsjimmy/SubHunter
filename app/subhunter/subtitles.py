@@ -4,6 +4,7 @@ from __future__ import annotations
 import gzip
 import io
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -270,8 +271,50 @@ def _files_from_gzip(filename: str, data: bytes, ctx: _ArchiveContext, depth: in
     return [SubtitleFile(name=base, data=raw, fmt=fmt, rel_path=_join_rel(prefix, base))]
 
 
+# ELF e_machine（机器架构）取值
+_ELF_MACHINES = {
+    "x86_64": 62, "amd64": 62,
+    "aarch64": 183, "arm64": 183,
+    "armv8l": 40, "armv7l": 40, "armv7": 40, "arm": 40,
+    "i386": 3, "i686": 3, "x86": 3,
+    "riscv64": 243,
+    "loongarch64": 258,
+}
+
+
+def _elf_machine(path: str) -> int | None:
+    """读取 ELF 可执行文件的 e_machine；非 ELF 或读取失败返回 None（交给系统按脚本/文件本身处理）。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(20)
+    except OSError:
+        return None
+    if len(head) < 20 or head[:4] != b"\x7fELF":
+        return None
+    order = {1: "little", 2: "big"}.get(head[5])
+    if not order:
+        return -1
+    return int.from_bytes(head[18:20], order)
+
+
+def _host_elf_machine() -> int | None:
+    return _ELF_MACHINES.get(platform.machine().lower())
+
+
+def _binary_runs_on_host(path: str) -> bool:
+    """判断内置/系统二进制是否适用于当前 CPU 架构（例如 ARM 版应用里不能使用 x86_64 的 7zz）。"""
+    machine = _elf_machine(path)
+    if machine is None:
+        return True
+    if machine < 0:
+        return False
+    host_machine = _host_elf_machine()
+    return host_machine is None or machine == host_machine
+
+
 def _find_extract_tool() -> tuple[str, str] | None:
     # 优先使用随应用打包的 7zz（飞牛原生包内置，支持 ZIP / RAR / 7Z / tar 等）
+    # 只选用与当前系统架构匹配的二进制（x86_64 / aarch64 等），避免装错架构时直接 Exec format error
     here = os.path.dirname(os.path.abspath(__file__))
     bundled = [
         os.path.join(here, "tools", "7zz"),
@@ -279,14 +322,14 @@ def _find_extract_tool() -> tuple[str, str] | None:
         os.path.join(here, "tools", "unrar"),
     ]
     env_tool = (os.environ.get("SUBHUNTER_7Z") or "").strip()
-    if env_tool and os.path.isfile(env_tool) and os.access(env_tool, os.X_OK):
+    if env_tool and os.path.isfile(env_tool) and os.access(env_tool, os.X_OK) and _binary_runs_on_host(env_tool):
         return (os.path.basename(env_tool), env_tool)
     for path in bundled:
-        if os.path.isfile(path) and os.access(path, os.X_OK):
+        if os.path.isfile(path) and os.access(path, os.X_OK) and _binary_runs_on_host(path):
             return (os.path.basename(path), path)
     for cand in ("7zz", "7z", "7za", "unar", "unrar", "unrar-free", "bsdtar"):
         path = shutil.which(cand)
-        if path:
+        if path and _binary_runs_on_host(path):
             return (cand, path)
     return None
 
@@ -296,7 +339,7 @@ def _files_from_archive_with_tool(
 ) -> list[SubtitleFile]:
     tool = _find_extract_tool()
     if not tool:
-        raise SubtitleError("缺少解压工具，无法打开 RAR 或 7Z 文件")
+        raise SubtitleError(f"缺少适用于当前系统架构（{platform.machine() or '未知'}）的解压工具，无法打开 RAR 或 7Z 文件")
     suffix = os.path.splitext(filename)[1] or ".rar"
     if suffix.lower() not in (".zip", ".rar", ".7z", ".tar", ".gz"):
         suffix = ".rar"
@@ -409,12 +452,12 @@ def extract_subtitle_files(filename: str, data: bytes) -> list[SubtitleFile]:
         out = _extract_recursive(filename, data, depth=0, prefix="", ctx=ctx)
     except SubtitleError as exc:
         # 顶层 RAR/7Z 缺工具等直接报明确原因
-        if "缺少解压工具" in str(exc):
+        if "解压工具" in str(exc):
             raise
         raise SubtitleError(str(exc)) from exc
     if not out:
         detail = "；".join(dict.fromkeys(ctx.errors))
-        if detail and "缺少解压工具" in detail:
+        if detail and "解压工具" in detail:
             raise SubtitleError(detail)
         raise SubtitleError("压缩包内没有找到字幕文件（.srt/.ass/.vtt/.sup 等，已尝试解压嵌套压缩包）" + (f"：{detail}" if detail else ""))
     return out
@@ -470,7 +513,7 @@ def validate_and_normalize(data: bytes, fmt: str, to_utf8: bool = True) -> bytes
     fmt_guess = fmt or "srt"
     if fmt_guess == "srt":
         if "-->" not in text:
-            raise SubtitleError("SRT 字幕格式校验失败（缺少时间轴 -->）")
+            raise SubtitleError("SRT 字幕格式校验失败（缺少时间轴 --> ）")
     elif fmt_guess in ("ass", "ssa"):
         if "[events]" not in low and "dialogue:" not in low:
             raise SubtitleError("ASS/SSA 字幕格式校验失败（缺少 [Events]/Dialogue）")
