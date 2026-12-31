@@ -1,0 +1,489 @@
+"""任务取消回归测试：取消排队中 / 搜索中的任务后不会继续写入字幕。"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+import test_subhunter as th
+
+from subhunter import engine as engine_mod
+from subhunter.providers.base import DownloadResult
+
+SUBTITLE_SUFFIXES = (".srt", ".ass", ".ssa", ".sub")
+
+
+class CancelTaskMixin:
+    def inject_media_dirs(self, workers=None):
+        """测试环境（如 Windows）下 POSIX 路径校验会丢弃临时目录，这里把真实目录注入引擎设置。
+
+        Linux 上 sanitize_settings 会保留 media_dirs，注入逻辑不会生效，测试保持原样。
+        """
+        original = engine_mod.load_settings
+
+        def load_with_dirs(db):
+            cfg = original(db)
+            if not cfg.get("media_dirs"):
+                cfg["media_dirs"] = [self.lib]
+            if workers:
+                cfg["workers"] = workers
+            return cfg
+
+        patcher = mock.patch.object(engine_mod, "load_settings", side_effect=load_with_dirs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class CancelTaskTests(CancelTaskMixin, th.EngineTestBase):
+    movie = "Arrival.2016.1080p.WEB-DL.mkv"
+
+    def make_engine(self, **settings):
+        eng = super().make_engine(**settings)
+        self.inject_media_dirs()
+        return eng
+
+    def add_movie(self, name=None):
+        name = name or self.movie
+        th.touch(os.path.join(self.lib, "movies", name), 30 * 1024 * 1024)
+        return name
+
+    def subtitle_files(self):
+        return sorted(
+            str(p) for p in Path(self.lib).rglob("*")
+            if p.is_file() and p.suffix.lower() in SUBTITLE_SUFFIXES
+        )
+
+    def test_cancel_while_downloading_does_not_write_subtitle(self):
+        """字幕数据已下载、尚未落盘时取消：不得写入文件、不得新增字幕记录。"""
+        name = self.add_movie()
+        started = threading.Event()
+        release = threading.Event()
+
+        def download(cand):
+            started.set()
+            release.wait(15)
+            return DownloadResult(filename="ok.srt", data=th.SRT_ZH, language="zh-Hans")
+
+        self.handlers["download"] = download
+        eng = self.make_engine(workers=1, languages=["zh-Hans"])
+        eng.start()
+        eng.scan()
+        self.assertTrue(started.wait(10), "任务未进入下载阶段")
+        row = self.status_of(eng, name)
+        self.assertEqual(row["status"], "searching")
+
+        res = eng.cancel_task(row["id"])
+        self.assertTrue(res["cancelled"])
+        self.assertEqual(res["status"], "cancelled")
+        self.assertEqual(self.status_of(eng, name)["status"], "cancelled")
+
+        release.set()
+        self.wait_idle(eng)
+
+        row = self.status_of(eng, name)
+        self.assertEqual(row["status"], "cancelled")
+        self.assertEqual(row["subtitle_path"], "")
+        self.assertEqual(row["error"], "已手动取消")
+        self.assertEqual(self.subtitle_files(), [])
+        self.assertEqual(eng.db.list_subtitles(media_id=row["id"]), [])
+        self.assertEqual(eng.db.query("SELECT * FROM subtitles"), [])
+        self.assertEqual(eng.db.usage_totals().get("subf2m", {}).get("downloaded", 0), 0)
+        self.assertEqual(len(self.handlers["download_calls"]), 1)
+
+    def test_cancel_then_retry_while_old_worker_still_running(self):
+        """取消后立刻重试：旧 worker 仍在下载，其结果不得落盘，需由新一轮任务重新搜索下载。"""
+        name = self.add_movie()
+        started = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+
+        def download(cand):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                started.set()
+                release.wait(15)
+            return DownloadResult(filename="ok.srt", data=th.SRT_ZH, language="zh-Hans")
+
+        self.handlers["download"] = download
+        eng = self.make_engine(workers=1, languages=["zh-Hans"])
+        eng.start()
+        eng.scan()
+        self.assertTrue(started.wait(10), "任务未进入下载阶段")
+        row = self.status_of(eng, name)
+        self.assertTrue(eng.cancel_task(row["id"])["cancelled"])
+
+        retry = eng.retry_task(row["id"])
+        self.assertEqual(retry["status"], "pending")
+        self.assertEqual(self.status_of(eng, name)["status"], "pending")
+        # 旧 worker 尚未退出，此刻不应有任何字幕文件
+        self.assertEqual(self.subtitle_files(), [])
+
+        release.set()
+        self.wait_idle(eng)
+        row = self.status_of(eng, name)
+        self.assertEqual(row["status"], "downloaded")
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(len(self.subtitle_files()), 1)
+        self.assertEqual(len(eng.db.list_subtitles(media_id=row["id"])), 1)
+
+    def test_cancel_while_searching_stops_download_and_write(self):
+        """字幕库请求返回前取消：返回后不得再下载候选，更不得写入字幕。"""
+        name = self.add_movie()
+        started = threading.Event()
+        release = threading.Event()
+
+        def search(media, ctx):
+            started.set()
+            release.wait(15)
+            return th.default_search(media, ctx)
+
+        self.handlers["search"] = search
+        eng = self.make_engine(workers=1, languages=["zh-Hans"])
+        eng.start()
+        eng.scan()
+        self.assertTrue(started.wait(10), "任务未进入搜索阶段")
+        row = self.status_of(eng, name)
+        self.assertEqual(row["status"], "searching")
+
+        self.assertTrue(eng.cancel_task(row["id"])["cancelled"])
+        release.set()
+        self.wait_idle(eng)
+
+        row = self.status_of(eng, name)
+        self.assertEqual((row["status"], row["subtitle_path"]), ("cancelled", ""))
+        self.assertEqual(self.handlers["download_calls"], [])
+        self.assertEqual(self.subtitle_files(), [])
+        self.assertEqual(eng.db.list_subtitles(media_id=row["id"]), [])
+        self.assertEqual(len(self.handlers["search_calls"]), 1)
+        self.assertEqual(eng.db.status_counts().get("downloaded", 0), 0)
+
+    def test_cancel_pending_task_is_never_processed(self):
+        """排队中的任务取消后，worker 取到它也不会搜索或下载。"""
+        first, second = "Arrival.2016.1080p.WEB-DL.mkv", "Zodiac.2007.1080p.WEB-DL.mkv"
+        for name in (first, second):
+            self.add_movie(name)
+        started = threading.Event()
+        release = threading.Event()
+
+        def search(media, ctx):
+            if not started.is_set():
+                started.set()
+                release.wait(15)
+            return th.default_search(media, ctx)
+
+        self.handlers["search"] = search
+        eng = self.make_engine(workers=1, languages=["zh-Hans"])
+        eng.start()
+        eng.scan()
+        self.assertTrue(started.wait(10))
+        th.wait_until(lambda: eng.db.status_counts().get("pending", 0) == 1, timeout=10)
+        rows = eng.db.query("SELECT id, filename, status FROM media ORDER BY id")
+        pending = next(r for r in rows if r["status"] == "pending")
+        searching = next(r for r in rows if r["status"] == "searching")
+
+        res = eng.cancel_task(pending["id"])
+        self.assertTrue(res["cancelled"])
+        release.set()
+        self.wait_idle(eng)
+
+        cancelled = eng.db.get_media(pending["id"])
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertEqual(cancelled["subtitle_path"], "")
+        searched_titles = [c["title"] for c in self.handlers["search_calls"]]
+        self.assertNotIn(cancelled["title"], searched_titles)
+        self.assertEqual(eng.db.list_subtitles(media_id=pending["id"]), [])
+        # 另一个未取消的任务正常完成
+        done = eng.db.get_media(searching["id"])
+        self.assertEqual(done["status"], "downloaded")
+        subs = self.subtitle_files()
+        self.assertEqual(len(subs), 1)
+        self.assertIn(Path(first).stem, subs[0])
+        self.assertNotIn(Path(cancelled["filename"]).stem, subs[0])
+
+    def test_cancel_downloaded_task_is_rejected(self):
+        name = self.add_movie()
+        eng = self.make_engine(workers=1, languages=["zh-Hans"])
+        eng.start()
+        eng.scan()
+        self.wait_idle(eng)
+        row = self.status_of(eng, name)
+        self.assertEqual(row["status"], "downloaded")
+        self.assertEqual(len(self.subtitle_files()), 1)
+
+        res = eng.cancel_task(row["id"])
+        self.assertFalse(res["cancelled"])
+        self.assertEqual(res["status"], "downloaded")
+        self.assertIn("无法取消", res["message"])
+        self.assertEqual(self.status_of(eng, name)["status"], "downloaded")
+        self.assertEqual(len(self.subtitle_files()), 1)
+        self.assertEqual(len(eng.db.list_subtitles(media_id=row["id"])), 1)
+
+    def test_batch_cancel_mixed_tasks(self):
+        names = ["Arrival.2016.1080p.WEB-DL.mkv", "Zodiac.2007.1080p.WEB-DL.mkv",
+                 "Whiplash.2014.1080p.WEB-DL.mkv"]
+        for name in names:
+            self.add_movie(name)
+        started = threading.Event()
+        release = threading.Event()
+
+        def search(media, ctx):
+            started.set()
+            release.wait(15)
+            return th.default_search(media, ctx)
+
+        self.handlers["search"] = search
+        eng = self.make_engine(workers=2, languages=["zh-Hans"])
+        eng.start()
+        eng.scan()
+        self.assertTrue(started.wait(10))
+        th.wait_until(lambda: eng.db.status_counts().get("searching", 0) == 2
+                      and eng.db.status_counts().get("pending", 0) == 1, timeout=10)
+        rows = eng.db.query("SELECT id, status FROM media ORDER BY id")
+        self.assertEqual(sorted(r["status"] for r in rows), ["pending", "searching", "searching"])
+        ids = [r["id"] for r in rows]
+
+        res = eng.cancel_tasks(ids + [999999])
+        self.assertEqual((res["cancelled"], res["skipped"], res["total"]), (3, 1, 4))
+        self.assertEqual(set(res["ids"]), set(ids))
+        with self.assertRaises(ValueError):
+            eng.cancel_tasks([])
+
+        release.set()
+        self.wait_idle(eng)
+        counts = eng.db.status_counts()
+        self.assertEqual(counts.get("cancelled", 0), 3)
+        self.assertEqual(counts.get("downloaded", 0), 0)
+        self.assertEqual(counts.get("pending", 0), 0)
+        self.assertEqual(counts.get("searching", 0), 0)
+        self.assertEqual(self.subtitle_files(), [])
+        self.assertEqual(eng.db.query("SELECT * FROM subtitles"), [])
+        self.assertEqual(self.handlers["download_calls"], [])
+        for row in eng.db.query("SELECT status, subtitle_path FROM media"):
+            self.assertEqual((row["status"], row["subtitle_path"]), ("cancelled", ""))
+
+    def test_cancel_unknown_or_repeated_task(self):
+        eng = self.make_engine(workers=1, languages=["zh-Hans"])
+        eng.start()
+        with self.assertRaises(ValueError):
+            eng.cancel_task(123456)
+
+        name = self.add_movie()
+        started = threading.Event()
+        release = threading.Event()
+
+        def search(media, ctx):
+            started.set()
+            release.wait(15)
+            return th.default_search(media, ctx)
+
+        self.handlers["search"] = search
+        eng.scan()
+        self.assertTrue(started.wait(10))
+        row = self.status_of(eng, name)
+        self.assertTrue(eng.cancel_task(row["id"])["cancelled"])
+        again = eng.cancel_task(row["id"])
+        self.assertFalse(again["cancelled"])
+        self.assertEqual(again["status"], "cancelled")
+        release.set()
+        self.wait_idle(eng)
+        self.assertEqual(self.subtitle_files(), [])
+
+    def test_cancelled_task_survives_scan_and_can_retry(self):
+        name = self.add_movie()
+        started = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+
+        def search(media, ctx):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                started.set()
+                release.wait(15)
+            return th.default_search(media, ctx)
+
+        self.handlers["search"] = search
+        eng = self.make_engine(workers=1, languages=["zh-Hans"])
+        eng.start()
+        eng.scan()
+        self.assertTrue(started.wait(10))
+        row = self.status_of(eng, name)
+        self.assertTrue(eng.cancel_task(row["id"])["cancelled"])
+        release.set()
+        self.wait_idle(eng)
+        self.assertEqual(self.status_of(eng, name)["status"], "cancelled")
+        self.assertEqual(self.subtitle_files(), [])
+
+        # 增量扫描与全量扫描都不应让已取消任务自动复活
+        eng.scan()
+        self.wait_idle(eng)
+        eng.scan(full=True)
+        self.wait_idle(eng)
+        self.assertEqual(self.status_of(eng, name)["status"], "cancelled")
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(self.subtitle_files(), [])
+
+        # 手动重试可以恢复搜索并正常写入字幕
+        res = eng.retry_task(row["id"])
+        self.assertEqual(res["status"], "pending")
+        self.wait_idle(eng)
+        row = self.status_of(eng, name)
+        self.assertEqual(row["status"], "downloaded")
+        self.assertEqual(len(self.subtitle_files()), 1)
+        self.assertEqual(len(eng.db.list_subtitles(media_id=row["id"])), 1)
+        self.assertEqual(calls["n"], 2)
+
+
+class CancelTaskApiTests(CancelTaskMixin, th.EngineTestBase):
+    def setUp(self):
+        super().setUp()
+        self.httpd = None
+        self.port = 0
+        self.inject_media_dirs(workers=1)
+
+    def tearDown(self):
+        if self.httpd is not None:
+            try:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+            except Exception:
+                pass
+        super().tearDown()
+
+    def start_server(self):
+        from subhunter import server as server_mod
+        from subhunter.config import save_provider_config, save_settings
+        from subhunter.db import Database
+
+        handlers = self.handlers
+        active = ["subf2m"]
+
+        def fake_build(configs, data_dir, timeout=20.0):
+            return {
+                pid: th.FakeProvider(handlers, pid=pid, enabled=pid in active, data_dir=data_dir, timeout=timeout)
+                for pid in ("subf2m", "subtitlecat", "subhd", "opensubtitles", "subdl", "assrt", "zimuku")
+            }
+
+        patcher = mock.patch.object(engine_mod, "build_providers", side_effect=fake_build)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        db = Database(os.path.join(self.data, "subhunter.db"))
+        save_settings(db, {"watch_enabled": False, "scan_enabled": False, "scan_on_start": False})
+        for pid in ("subf2m", "subtitlecat", "subhd", "opensubtitles", "subdl", "assrt", "zimuku"):
+            save_provider_config(db, pid, {"enabled": pid in active})
+        httpd, eng = server_mod.create_server("127.0.0.1", 0, self.data)
+        self.engines.append(eng)
+        self.httpd = httpd
+        self.port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+
+    def call(self, method, path, body=None):
+        url = f"http://127.0.0.1:{self.port}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def subtitle_files(self):
+        return sorted(
+            str(p) for p in Path(self.lib).rglob("*")
+            if p.is_file() and p.suffix.lower() in SUBTITLE_SUFFIXES
+        )
+
+    def test_cancel_api_endpoints_and_no_write(self):
+        """经 HTTP 接口取消正在搜索的任务后，搜索返回也不会下载或写入字幕。"""
+        for name in ("Arrival.2016.1080p.WEB-DL.mkv", "Zodiac.2007.1080p.WEB-DL.mkv"):
+            th.touch(os.path.join(self.lib, "movies", name), 30 * 1024 * 1024)
+        started = threading.Event()
+        release = threading.Event()
+
+        def search(media, ctx):
+            if not started.is_set():
+                started.set()
+                release.wait(20)
+            return th.default_search(media, ctx)
+
+        self.handlers["search"] = search
+        self.start_server()
+        code, data = self.call("POST", "/api/scan", {"full": False})
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertTrue(started.wait(15), "任务未进入搜索")
+        eng = self.engines[-1]
+        th.wait_until(lambda: eng.db.status_counts().get("pending", 0) == 1
+                      and eng.db.status_counts().get("searching", 0) == 1, timeout=10)
+        rows = {r["status"]: r for r in eng.db.query("SELECT id, status, title FROM media")}
+        searching_id = rows["searching"]["id"]
+        pending_id = rows["pending"]["id"]
+
+        code, data = self.call("GET", "/api/tasks?status=all&page=1&page_size=10")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["counts"]["pending"], 2)
+        self.assertEqual(data["counts"]["cancelled"], 0)
+        self.assertEqual(data["status_labels"]["cancelled"], "已取消")
+
+        # 单个取消排队中的任务
+        code, data = self.call("POST", f"/api/tasks/{pending_id}/cancel")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["cancelled"])
+        self.assertEqual(data["status"], "cancelled")
+        self.assertEqual(eng.db.get_media(pending_id)["status"], "cancelled")
+
+        # 批量取消：正在搜索的任务被取消，重复传入的已取消任务与不存在的 ID 计入跳过
+        code, data = self.call("POST", "/api/tasks/cancel", {"ids": [searching_id, pending_id, 999999]})
+        self.assertEqual(code, 200)
+        self.assertEqual((data["cancelled"], data["skipped"], data["total"]), (1, 2, 3))
+        self.assertEqual(data["ids"], [searching_id])
+        self.assertEqual(eng.db.get_media(searching_id)["status"], "cancelled")
+
+        # 不存在任务与非法参数
+        code, data = self.call("POST", "/api/tasks/999999/cancel")
+        self.assertEqual(code, 400)
+        self.assertFalse(data["ok"])
+        code, data = self.call("POST", "/api/tasks/cancel", {"ids": "1,2"})
+        self.assertEqual(code, 400)
+        code, data = self.call("POST", "/api/tasks/cancel", {"ids": []})
+        self.assertEqual(code, 400)
+
+        # 放行正在阻塞的搜索：不得再下载候选、写入字幕或新增字幕记录
+        release.set()
+        self.wait_idle(eng)
+        counts = eng.db.status_counts()
+        self.assertEqual(counts.get("cancelled", 0), 2)
+        self.assertEqual(counts.get("pending", 0), 0)
+        self.assertEqual(counts.get("searching", 0), 0)
+        self.assertEqual(counts.get("downloaded", 0), 0)
+        self.assertEqual(self.handlers["download_calls"], [])
+        self.assertEqual(self.subtitle_files(), [])
+        self.assertEqual(eng.db.query("SELECT * FROM subtitles"), [])
+        for row in eng.db.query("SELECT status, subtitle_path FROM media"):
+            self.assertEqual((row["status"], row["subtitle_path"]), ("cancelled", ""))
+
+        code, data = self.call("GET", "/api/tasks?status=cancelled")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["total"], 2)
+        code, data = self.call("GET", "/api/stats")
+        self.assertEqual(data["stats"]["counts"]["cancelled"], 2)
+        self.assertEqual(data["stats"]["counts"]["pending"], 0)
+        code, data = self.call("GET", "/api/logs?limit=30")
+        self.assertTrue(any("取消" in item["message"] for item in data["items"]))
+
+        # 取消后可以正常重试并完成下载
+        code, data = self.call("POST", f"/api/tasks/{searching_id}/retry", {})
+        self.assertEqual(code, 200)
+        th.wait_until(lambda: eng.db.get_media(searching_id)["status"] == "downloaded", timeout=20)
+        self.assertEqual(len(self.subtitle_files()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

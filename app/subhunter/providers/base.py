@@ -124,6 +124,22 @@ class Provider:
     def safe_time() -> float:
         return time.time()
 
+def language_wanted(language: str, wanted: set[str] | list[str] | tuple[str, ...]) -> bool:
+    """候选字幕的语言是否满足期望语言（与 matcher._lang_rank 的兼容规则保持一致）。
+
+    - 未指定期望语言时全部接受；
+    - 想要双语时，单语简/繁体中文可以兜底；
+    - 想要简/繁中文时，双语字幕也可用。
+    """
+    if not wanted or language in wanted:
+        return True
+    if language == "zh-Bi" and ("zh-Hans" in wanted or "zh-Hant" in wanted):
+        return True
+    if language in ("zh-Hans", "zh-Hant") and "zh-Bi" in wanted:
+        return True
+    return False
+
+
 def has_usable_candidate(media: MediaInfo, candidates: list[Candidate], languages: list[str]) -> bool:
     """至少有一个候选能通过引擎匹配规则时才算搜索命中，否则继续尝试别名。"""
     if not candidates:

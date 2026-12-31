@@ -182,6 +182,7 @@ cp "$PKG/config/privilege" "$PKG/config/resource" "$STAGE/config/"
 cp "$PKG/cmd/"* "$STAGE/cmd/"
 chmod +x "$STAGE/cmd/"*
 cp "$PKG/ICON.PNG" "$PKG/ICON_256.PNG" "$STAGE/"
+[ -f "${ROOT}/LICENSE" ] && cp "${ROOT}/LICENSE" "$STAGE/LICENSE"
 cp -r "$PKG/app/ui/." "$STAGE/app/ui/"
 cp -r "${ROOT}/fnos/wizard" "$STAGE/wizard"
 

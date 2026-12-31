@@ -41,7 +41,7 @@ _ZH_HANT_HINTS = (
     "zh-tw", "zh_tw", "zh-hk", "zh-hant", "zh_hant", "big_5_code", "big-5", "chinese traditional", "繁体", "繁中", "繁英", "繁體", "香港",
 )
 _ZH_HANT_TOKENS = {"cht", "tc", "big5", "traditional", "hant"}
-_ZH_BI_HINTS = ("双语", "雙語", "bilingual", "中英", "简英", "簡英", "简繁", "chs&eng", "chs_eng")
+_ZH_BI_HINTS = ("双语", "雙語", "bilingual", "中英", "简英", "簡英", "简繁", "chs&eng", "chs_eng", "zh-bi", "zh_bi")
 _EN_HINTS = ("english", "eng", "英语", "英文", "en-us", "en-gb")
 _JA_HINTS = ("japanese", "jpn", "日语", "日文", "日語")
 _KO_HINTS = ("korean", "kor", "韩语", "韩文", "韓語")
@@ -59,6 +59,12 @@ def normalize_lang(raw: str | Iterable[str] | None) -> str:
     compact = re.sub(r"[\s_]+", " ", text)
     tokens = {t for t in re.split(r"[^a-z0-9\u3400-\u9fff]+", compact) if t}
     if any(h in compact for h in _ZH_BI_HINTS):
+        return "zh-Bi"
+    if re.search(
+        r"(?:chs|cht|zh(?:-(?:cn|tw|hk|hans|hant))?|sc|tc)\s*[&+]\s*(?:eng|en)\b"
+        r"|(?:eng|en)\s*[&+]\s*(?:chs|cht|zh(?:-(?:cn|tw|hk|hans|hant))?|sc|tc)\b",
+        compact,
+    ):
         return "zh-Bi"
     if any(h in compact for h in _ZH_HANT_HINTS) or (tokens & _ZH_HANT_TOKENS):
         return "zh-Hant"

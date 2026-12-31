@@ -549,8 +549,9 @@ def detect_language_from_content(data: bytes) -> str:
     if hangul > 20:
         return "ko"
     if cjk > 20 and cjk * 3 >= latin:
-        simplified = len(re.findall(r"[这们后来国说时会对发经见过还进么样现当开关问题实现与电脑网络视频字幕下载时间]", sample))
-        traditional = len(re.findall(r"[這們後來國說時會對發經見過還進麼樣現當開關問題實現與電腦網路視頻字幕下載時間]", sample))
+        # 只统计简/繁各自独有的字形，避免「字幕」「下」「路」这类两边相同的字把计数带偏
+        simplified = len(re.findall(r"[这们后来国说时会对发经见过还进么样现当开关问题实现与电脑网络视频载间]", sample))
+        traditional = len(re.findall(r"[這們後來國說時會對發經見過還進麼樣現當開關問題實現與電腦網視頻載時間]", sample))
         return "zh-Hant" if traditional > simplified else "zh-Hans"
     if latin > 20:
         return "en"

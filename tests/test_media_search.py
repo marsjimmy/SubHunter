@@ -6,15 +6,18 @@ from unittest.mock import Mock, patch
 
 from test_subhunter import EngineTestBase, SRT_ZH, default_search, touch
 from subhunter.config import DEFAULT_SETTINGS, sanitize_settings
-from subhunter.matcher import Candidate, score_candidate, strong_match
+from subhunter.matcher import Candidate, _episode_info, score_candidate, strong_match, title_similarity
 from subhunter.parser import build_media_info, parse_media_name, nfo_index
-from subhunter.providers.base import DownloadResult, ProviderContext, ProviderError
+from subhunter.providers.base import DownloadResult, ProviderContext, ProviderError, language_wanted
 from subhunter.providers.subtitlecat import SubtitleCatProvider
 from subhunter.providers.subdl import SubDLProvider
 from subhunter.providers.subf2m import Subf2mProvider
 from subhunter.providers.opensubtitles import OpenSubtitlesProvider
 from subhunter.providers.assrt import AssrtProvider
+from subhunter.providers.subhd import SubHDProvider
+from subhunter.providers.zimuku import ZimukuProvider
 from subhunter.subtitles import SubtitleError, SubtitleFile, choose_best_file
+from subhunter.util import normalize_lang
 
 
 class MediaTests(unittest.TestCase):
@@ -170,6 +173,201 @@ class MediaTests(unittest.TestCase):
         got = sanitize_settings({"provider_order": ["assrt", "unknown", "assrt", None], "smart_search": "off"})
         self.assertEqual(got["provider_order"], ["assrt", *(k for k in default if k != "assrt")])
         self.assertFalse(got["smart_search"])
+
+
+class SearchLogicRegressionTests(unittest.TestCase):
+    def test_short_ascii_title_does_not_match_inside_longer_word(self):
+        for short, longer in [("Up", "Superman"), ("Her", "Hercules"), ("It", "The Little Things"), ("Coco", "Cocoon")]:
+            with self.subTest(short=short, longer=longer):
+                self.assertLess(title_similarity(short, longer), 0.5)
+        self.assertGreaterEqual(title_similarity("Up", "Up.2009.1080p.BluRay"), 0.8)
+        self.assertGreaterEqual(title_similarity("Her", "Her.2013.720p"), 0.8)
+        self.assertGreaterEqual(title_similarity("1917", "1917.2019.1080p.BluRay"), 0.9)
+        media = parse_media_name("Up.2009.1080p.mkv")
+        cand = Candidate("test", "id", title="Superman", release_name="Superman.1978.1080p", language="zh-Hans")
+        self.assertLess(score_candidate(media, cand, ["zh-Hans"]).score, 0)
+
+    def test_movie_with_conflicting_year_is_rejected(self):
+        media = parse_media_name("Dune.2021.1080p.WEB-DL.mkv")
+        wrong = Candidate("test", "a", title="Dune", release_name="Dune.1984.1080p.BluRay.x264", language="zh-Hans")
+        scored = score_candidate(media, wrong, ["zh-Hans"])
+        self.assertLess(scored.score, 0)
+        self.assertIn("年份", scored.reject_reason)
+        right = Candidate("test", "b", title="Dune", release_name="Dune.2021.1080p.WEB-DL", language="zh-Hans")
+        self.assertGreaterEqual(score_candidate(media, right, ["zh-Hans"]).score, 50)
+        # 片名自带年份（1917 / Blade Runner 2049）不能当成发布年份冲突
+        numeric = parse_media_name("1917.2019.1080p.mkv")
+        cand = Candidate("test", "c", title="1917", release_name="1917.2019.1080p.BluRay", language="zh-Hans")
+        self.assertGreaterEqual(score_candidate(numeric, cand, ["zh-Hans"]).score, 50)
+        sequel = parse_media_name("Blade.Runner.2049.2017.1080p.mkv")
+        cand = Candidate("test", "d", title="Blade Runner 2049", release_name="Blade Runner 2049 2017 1080p", language="zh-Hans")
+        self.assertGreaterEqual(score_candidate(sequel, cand, ["zh-Hans"]).score, 50)
+
+    def test_season_pack_episode_range_matches_middle_episode(self):
+        info = _episode_info("Show.S01E01-E12.1080p.WEB-DL")
+        self.assertEqual(info["ranges"], {(1, 1, 12)})
+        self.assertTrue(info["pack"])
+        self.assertFalse(_episode_info("Show.S01E01-1080p")["ranges"])
+        media = parse_media_name("Show.S01E05.1080p.mkv")
+        for label in ("Show.S01E01-E12.1080p.WEB-DL", "Show.S01E01-12.1080p.WEB-DL", "Show.E01-E12.1080p"):
+            with self.subTest(label=label):
+                cand = Candidate("test", label, title="Show", release_name=label, is_tv=True, language="zh-Hans")
+                scored = score_candidate(media, cand, ["zh-Hans"])
+                self.assertGreaterEqual(scored.score, 50, scored.reject_reason)
+                self.assertTrue(scored.score_detail.get("pack"))
+                self.assertFalse(strong_match(media, scored, 50))
+        wrong_season = Candidate("test", "s2", title="Show", release_name="Show.S02E01-E12.1080p",
+                                 is_tv=True, language="zh-Hans")
+        self.assertLess(score_candidate(media, wrong_season, ["zh-Hans"]).score, 0)
+
+    def test_bilingual_language_normalization_and_fallback(self):
+        self.assertEqual(normalize_lang("zh-Bi"), "zh-Bi")
+        self.assertEqual(normalize_lang("zh-cn&eng"), "zh-Bi")
+        self.assertEqual(normalize_lang("Movie.zh-Bi.srt"), "zh-Bi")
+        self.assertTrue(language_wanted("zh-Hans", {"zh-Bi"}))
+        self.assertTrue(language_wanted("zh-Bi", {"zh-Hans"}))
+        self.assertFalse(language_wanted("en", {"zh-Hans"}))
+        self.assertEqual(SubHDProvider._lang_of_labels(["简英"]), "zh-Bi")
+        self.assertEqual(SubHDProvider._lang_of_labels(["简体", "英文"]), "zh-Bi")
+        p = AssrtProvider({"enabled": True}, "", 5)
+        subs = [{"id": 1, "native_name": "Show.S01E01", "videoname": "Show.S01E01",
+                 "lang": {"desc": "简体", "langlist": {"langchs": 1}}}]
+        self.assertEqual([c.uid for c in p._build_candidates(subs, {"zh-Bi"})], ["assrt:1"])
+        self.assertEqual([c.uid for c in p._build_candidates(subs, {"zh-Hans"})], ["assrt:1"])
+        self.assertEqual(p._build_candidates(subs, {"en"}), [])
+
+    def test_assrt_direct_file_picks_target_episode(self):
+        direct = [{"url": f"/f{n}", "f": f"Show.S01E{n:02d}.chs.srt"} for n in (1, 2, 3)]
+        cand = Candidate("assrt", "assrt:1", fmt="srt", ref={"id": 1, "season": 1, "episode": 3})
+        self.assertEqual(AssrtProvider._pick_direct_file(direct, cand)["f"], "Show.S01E03.chs.srt")
+        movie = Candidate("assrt", "assrt:2", fmt="ass", ref={"id": 2})
+        direct2 = [{"url": "/a", "f": "Movie.srt"}, {"url": "/b", "f": "Movie.ass"}]
+        self.assertEqual(AssrtProvider._pick_direct_file(direct2, movie)["f"], "Movie.ass")
+        missing = Candidate("assrt", "assrt:3", fmt="srt", ref={"id": 3, "season": 1, "episode": 9})
+        self.assertIsNone(AssrtProvider._pick_direct_file(direct, missing))
+
+    def test_subtitlecat_bilingual_request_accepts_chinese_srt(self):
+        p = SubtitleCatProvider({"enabled": True}, "", 5)
+        index = '<a href="subs/7/show.html">Show S01E01</a>'
+        detail = '<a href="/subs/7/show-zh.srt">download</a>'
+        with patch.object(p, "get", side_effect=[Mock(status=200, text=index), Mock(status=200, text=detail)]), \
+                patch.object(p, "client"):
+            out = p.search(parse_media_name("Show.S01E01.mkv"), ProviderContext(languages=["zh-Bi"]))
+        self.assertEqual([c.language for c in out], ["zh-Hans"])
+
+
+class ZimukuSubhdParsingTests(unittest.TestCase):
+    def test_zimuku_detail_rows_do_not_bleed_into_neighbors(self):
+        p = ZimukuProvider({"enabled": True, "base_url": "https://zimuku.example"}, "", 5)
+        html = """<html><body>
+<nav>简体中文 繁体中文 首页</nav>
+<div class="container">
+<table class="table"><tbody>
+<tr><td>双语字幕</td><td>The.Movie.2024.1080p.WEB-DL.chs.eng.srt</td><td>ASS</td><td>12.3 GB</td><td><a href="/dld/aaa.html">下载</a></td><td>88次下载</td><td>2024-01-02</td></tr>
+<tr><td>简体中文</td><td>The.Movie.2024.1080p.WEB-DL.chs.srt</td><td>SRT</td><td>85 KB</td><td><a href="/dld/bbb.html">下载</a></td><td>7次下载</td><td>2024-01-03</td></tr>
+<tr><td>英文</td><td>The.Movie.2024.1080p.WEB-DL.en.srt</td><td>SRT</td><td>90 KB</td><td><a href="/dld/ccc.html">下载</a></td><td>5次下载</td><td>2024-01-04</td></tr>
+</tbody></table>
+</div></body></html>"""
+        items = p._parse_detail(html, "https://zimuku.example/detail/x.html")
+        self.assertEqual([it["href"].rsplit("/", 1)[-1] for it in items],
+                         ["aaa.html", "bbb.html", "ccc.html"])
+        self.assertEqual([(it["language"], it["lang_label"]) for it in items],
+                         [("zh-Bi", "双语字幕"), ("zh-Hans", "简体中文"), ("en", "英文")])
+        self.assertEqual([it["fmt"] for it in items], ["ass", "srt", "srt"])
+        self.assertEqual([it["name"] for it in items], [
+            "The.Movie.2024.1080p.WEB-DL.chs.eng.srt",
+            "The.Movie.2024.1080p.WEB-DL.chs.srt",
+            "The.Movie.2024.1080p.WEB-DL.en.srt",
+        ])
+        self.assertEqual([it["downloads"] for it in items], [88, 7, 5])
+        self.assertEqual([it["note"] for it in items], ["2024-01-02", "2024-01-03", "2024-01-04"])
+
+    def test_zimuku_onclick_download_ignores_page_nav_language(self):
+        p = ZimukuProvider({"enabled": True, "base_url": "https://zimuku.example"}, "", 5)
+        html = """<html><body>
+<nav>简体中文 首页</nav>
+<table><tr>
+<td>英文</td><td>Movie.en.srt</td><td>SRT</td>
+<td><button onclick="location.href='/dld/on1.html'">下载</button></td>
+<td>3次下载</td>
+</tr></table>
+</body></html>"""
+        items = p._parse_detail(html, "https://zimuku.example/detail/x.html")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["href"], "https://zimuku.example/dld/on1.html")
+        self.assertEqual((items[0]["language"], items[0]["lang_label"]), ("en", "英文"))
+        self.assertEqual(items[0]["fmt"], "srt")
+        self.assertEqual(items[0]["name"], "Movie.en.srt")
+        self.assertEqual(items[0]["downloads"], 3)
+
+    def test_zimuku_detect_lang_word_boundaries(self):
+        self.assertEqual(ZimukuProvider._detect_lang("大小 1.2 GB 英文"), ("en", "英文"))
+        self.assertEqual(ZimukuProvider._detect_lang("1.2GB 繁体"), ("zh-Hant", "繁体中文"))
+        self.assertEqual(ZimukuProvider._detect_lang("Revenge.2024.1080p x264"), ("zh-Hans", "中文"))
+        self.assertEqual(ZimukuProvider._detect_lang("Movie.2024.chs&eng.srt"), ("zh-Bi", "双语字幕"))
+        self.assertEqual(ZimukuProvider._detect_lang("BDrip 1080p 简体"), ("zh-Hans", "简体中文"))
+
+    def test_subhd_cards_isolated_and_class_tolerant(self):
+        p = SubHDProvider({"enabled": True, "base_url": "https://subhd.example"}, "", 5)
+        page = """<html><body>
+<aside><a class="link-dark align-middle" href="/a/side1">推荐字幕</a></aside>
+<div class="bg-white shadow-sm rounded-3 mb-4 p-3">
+  <a href="/a/abc123" class="align-middle link-dark">三体 S01E01</a>
+  <div class="view-text text-secondary text-truncate"><a href="/d/m1">Three.Body.S01E01.1080p.WEB-DL</a></div>
+  <div class="text-truncate py-2 f11 mb-1">
+    <span class="fw-bold p-1">简体中文</span>
+    <span class="p-1 text-secondary">SRT</span>
+    <span class="rounded p-1 me-1 text-white">官方</span>
+  </div>
+  <div><span class="me-3 align-text-top">1.2k</span><span class="align-text-top me-3">88</span></div>
+  <a class="text-dark fw-bold" href="/u/u1">上传者</a>
+  <time datetime="2024-02-03T12:00:00">2024-02-03</time>
+</div>
+<div class="bg-white shadow-sm rounded-3 mb-4">
+  <a class="link-dark align-middle" href='/a/def456'>三体 S01E01 双语</a>
+  <div class="view-text text-secondary"><a href="/d/m2">Three.Body.S01E01.BluRay</a></div>
+  <div class="text-truncate py-2 f11">
+    <span class="p-1 fw-bold">简英</span>
+    <span class="p-1 text-secondary">ASS</span>
+  </div>
+  <div><span class="align-text-top me-3">66</span></div>
+</div>
+</body></html>"""
+        cards = p._parse_cards(page)
+        self.assertEqual([c["sid"] for c in cards], ["abc123", "def456"])
+        first, second = cards
+        self.assertEqual(first["title"], "三体 S01E01")
+        self.assertEqual(first["release"], "Three.Body.S01E01.1080p.WEB-DL")
+        self.assertEqual((first["language"], first["lang_labels"]), ("zh-Hans", ["简体中文"]))
+        self.assertEqual(first["fmt"], "srt")
+        self.assertEqual(first["downloads"], 88)
+        self.assertEqual(first["uploader"], "上传者")
+        self.assertEqual(first["date"], "2024-02-03")
+        self.assertEqual(first["source_label"], "官方")
+        self.assertEqual(second["title"], "三体 S01E01 双语")
+        self.assertEqual(second["release"], "Three.Body.S01E01.BluRay")
+        self.assertEqual((second["language"], second["lang_labels"]), ("zh-Bi", ["简英"]))
+        self.assertEqual(second["fmt"], "ass")
+        self.assertEqual(second["downloads"], 66)
+
+    def test_subhd_card_labels_before_title_are_still_scoped_to_card(self):
+        p = SubHDProvider({"enabled": True, "base_url": "https://subhd.example"}, "", 5)
+        page = """<html><body>
+<div class="bg-white shadow-sm rounded-3 mb-4">
+  <div class="text-truncate py-2 f11"><span class="p-1 fw-bold">繁體中文</span><span class="p-1 text-secondary">SRT</span></div>
+  <a class="link-dark align-middle" href="/a/xyz789">三体 S01E02</a>
+  <div class="view-text text-secondary"><a href="/d/m3">Three.Body.S01E02</a></div>
+  <div><span class="align-text-top me-3">12</span></div>
+</div>
+<div class="bg-white shadow-sm rounded-3 mb-4">
+  <a class="link-dark align-middle" href="/a/uvw000">三体 S01E03</a>
+  <div class="view-text text-secondary"><a href="/d/m4">Three.Body.S01E03</a></div>
+  <div class="text-truncate py-2 f11"><span class="p-1 fw-bold">英文</span><span class="p-1 text-secondary">SRT</span></div>
+</div>
+</body></html>"""
+        cards = p._parse_cards(page)
+        self.assertEqual([(c["sid"], c["language"]) for c in cards],
+                         [("xyz789", "zh-Hant"), ("uvw000", "en")])
 
 
 def match(pid, language=None):

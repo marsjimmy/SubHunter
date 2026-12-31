@@ -11,7 +11,7 @@ from ..httpclient import NetworkError
 from ..matcher import Candidate, title_similarity
 from ..parser import MediaInfo, has_cjk
 from ..util import normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
 
 _OS_TO_INTERNAL = {
     "zh-cn": "zh-Hans", "zh-tw": "zh-Hant", "zh": "zh-Hans", "zh-hans": "zh-Hans", "zh-hant": "zh-Hant",
@@ -194,9 +194,7 @@ class OpenSubtitlesProvider(Provider):
             # 双语识别
             if re.search(r"(?i)双语|雙語|bilingual|chs[&._-]?eng|简英|繁英|中英", release_full + " " + str(attrs.get("comments") or "")):
                 language = "zh-Bi"
-            if wanted and language not in wanted and not (
-                language == "zh-Bi" and ("zh-Hans" in wanted or "zh-Hant" in wanted)
-            ):
+            if not language_wanted(language, wanted):
                 continue
             seen_uids.add(uid)
             fmt = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else "srt"

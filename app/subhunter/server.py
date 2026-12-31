@@ -236,6 +236,7 @@ class Handler(BaseHTTPRequestHandler):
                 "skipped": counts.get("skipped", 0),
                 "not_found": counts.get("not_found", 0),
                 "failed": counts.get("failed", 0),
+                "cancelled": counts.get("cancelled", 0),
                 "ignored": counts.get("ignored", 0),
             }
             result["status_labels"] = STATUS_LABELS
@@ -247,6 +248,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/tasks/retry-not-found" and method == "POST":
             self._ok(eng.retry_not_found_tasks())
+            return
+        if path == "/api/tasks/cancel" and method == "POST":
+            ids = body.get("ids")
+            if not isinstance(ids, list):
+                raise ValueError("请选择要取消的任务")
+            self._ok(eng.cancel_tasks(ids))
             return
 
         m = re.fullmatch(r"/api/tasks/(\d+)", path)
@@ -263,7 +270,7 @@ class Handler(BaseHTTPRequestHandler):
             self._ok({"item": detail})
             return
 
-        m = re.fullmatch(r"/api/tasks/(\d+)/(retry|ignore|unignore|search)", path)
+        m = re.fullmatch(r"/api/tasks/(\d+)/(retry|ignore|unignore|search|cancel)", path)
         if m and method == "POST":
             mid = int(m.group(1))
             action = m.group(2)
@@ -273,6 +280,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._ok(eng.ignore_task(mid))
             elif action == "unignore":
                 self._ok(eng.unignore_task(mid))
+            elif action == "cancel":
+                self._ok(eng.cancel_task(mid))
             else:
                 body["media_id"] = mid
                 self._ok({"result": eng.manual_search(body)})

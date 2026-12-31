@@ -48,9 +48,19 @@ class Candidate:
         return d
 
 
+_EPISODE_RANGE_RE = re.compile(
+    # S01E01-E12 / S01E01-12 / E01-E12 / E01-12 / 1x01-1x12 / 第1-12集 等合集跨度写法
+    r"(?:s(?P<s1>\d{1,2})[ ._-]*)?(?:e(?:p|pisode)?[ ._-]*)(?P<a1>\d{1,4})\s*[-~–—]\s*"
+    r"(?:(?:s(?P<s2>\d{1,2})[ ._-]*)?(?:e(?:p|pisode)?[ ._-]*))?(?P<b1>\d{1,4})(?![\dpPiI])"
+    r"|(?<![a-z0-9])(?P<sx1>\d{1,2})x(?P<ax>\d{1,4})\s*[-~–—]\s*(?:(?P<sx2>\d{1,2})x)?(?P<bx>\d{1,4})(?![\dpPiI])"
+    r"|第\s*(?P<cn1>\d{1,4})\s*[-~–—至到]\s*(?P<cn2>\d{1,4})\s*[集话話]",
+    re.I,
+)
+
+
 def _episode_info(text: str) -> dict[str, Any]:
     """从候选文本中提取季集信息。"""
-    out: dict[str, Any] = {"pairs": set(), "episodes": set(), "seasons": set(), "pack": False}
+    out: dict[str, Any] = {"pairs": set(), "episodes": set(), "seasons": set(), "pack": False, "ranges": set()}
     if not text:
         return out
     low = text.lower()
@@ -61,6 +71,25 @@ def _episode_info(text: str) -> dict[str, Any]:
             out["seasons"].add(mark.season)
         elif mark.episode is not None:
             out["episodes"].add(mark.episode)
+    for m in _EPISODE_RANGE_RE.finditer(text):
+        if m.group("a1") is not None:
+            s1 = int(m.group("s1")) if m.group("s1") else None
+            s2 = int(m.group("s2")) if m.group("s2") else s1
+            start, end = int(m.group("a1")), int(m.group("b1"))
+        elif m.group("ax") is not None:
+            s1 = s2 = int(m.group("sx1"))
+            if m.group("sx2") and int(m.group("sx2")) != s1:
+                continue
+            start, end = int(m.group("ax")), int(m.group("bx"))
+        else:
+            s1 = s2 = None
+            start, end = int(m.group("cn1")), int(m.group("cn2"))
+        if (s1 is not None and s1 > 99) or (s2 is not None and s2 > 99) or s2 != s1:
+            continue
+        if start < 1 or end > 999 or end <= start or end - start > 200:
+            continue
+        out["ranges"].add((s1, start, end))
+        out["pack"] = True
     if re.search(r"(?i)complete|season[ ._-]?\d+[ ._-]?(?:complete|pack)|全集|[全共]\s*\d+\s*集|整季|全季|合集|season\s*pack|full[ ._-]?season|s\d{1,2}\s*$", low):
         out["pack"] = True
     return out
@@ -68,6 +97,15 @@ def _episode_info(text: str) -> dict[str, Any]:
 
 def _year_tokens(text: str) -> set[int]:
     return {int(m.group(1)) for m in re.finditer(r"(?<![0-9])((?:19|20)\d{2})(?![0-9pPiI])", text or "")}
+
+
+_RELEASE_SUFFIX_RE = re.compile(
+    r"^(?:19\d{2}|20\d{2}|\d{3,4}[pi]|4k|uhd|hdr(?:10)?|dovi|dv|sdr|bluray|blu ray|bdrip|brrip|bdremux|remux|"
+    r"web|web dl|webdl|webrip|hdtv|dvd|dvdrip|dvdscr|x26[45]|h 26[45]|hevc|avc|av1|xvid|divx|"
+    r"10bit|8bit|12bit|proper|repack|internal|extended|unrated|remastered|imax|complete|"
+    r"aac|ac3|eac3|ddp|dd|dts|truehd|flac|lpcm|atmos|"
+    r"s\d{1,2}|e\d{1,4}|ep\d{1,4}|episode|season|multi|dual)\b"
+)
 
 
 def title_similarity(a: str, b: str) -> float:
@@ -79,22 +117,43 @@ def title_similarity(a: str, b: str) -> float:
     # 单字片名只匹配独立词及其后的年份、季集、画质，避免“她”误中“她的故事”。
     if len(na) == 1:
         return 0.95 if re.match(rf"^{re.escape(na)} (?:19\d\d|20\d\d|s\d|ep?\d|第|1080p|2160p|720p|4k)", nb) else 0.0
+    ascii_pair = bool(re.fullmatch(r"[a-z0-9 ]+", na) and re.fullmatch(r"[a-z0-9 ]+", nb))
+    fuzzy_cap = 1.0
     if len(na) >= 2 and len(nb) >= 2 and (na in nb or nb in na):
         shorter, longer = (na, nb) if len(na) <= len(nb) else (nb, na)
-        ratio = len(shorter) / max(len(longer), 1)
-        return 0.86 + 0.12 * ratio if ratio >= 0.4 else 0.80
+        # 英文/数字标题的包含关系必须落在完整单词边界上，避免 “Up” 误中 “Superman”。
+        if not ascii_pair or f" {shorter} " in f" {longer} ":
+            allow = True
+            if ascii_pair and shorter.isalpha() and len(shorter) <= 3:
+                if longer.startswith(shorter + " "):
+                    rest = longer[len(shorter):].strip()
+                else:
+                    rest = longer.replace(shorter, " ", 1).strip()
+                # 2-3 个字母的短片名只有后面紧跟年份/画质等发布信息时才算同一作品，
+                # 避免 “Up” 误中 “Up in the Air”、“Her” 误中 “Her Story”。
+                allow = bool(_RELEASE_SUFFIX_RE.match(rest))
+            if allow:
+                ratio = len(shorter) / max(len(longer), 1)
+                if ascii_pair and shorter.isdigit() and ratio < 0.5:
+                    # 《1917》《300》等数字片名：后面接年份/画质时视为同一作品。
+                    return 0.95
+                return 0.86 + 0.12 * ratio if ratio >= 0.4 else 0.80
+            fuzzy_cap = 0.45
+        elif ascii_pair:
+            # 只在单词内部出现的包含（如 “Coco” 与 “Cocoon”）不能直接按包含关系给高分。
+            fuzzy_cap = 0.45
     seq = SequenceMatcher(None, na, nb).ratio()
     ta = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", na))
     tb = set(re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]", nb))
     jac = len(ta & tb) / max(len(ta | tb), 1) if (ta and tb) else 0.0
     result = max(seq, jac * 1.05)  # 轻微提升分词重叠
     # 纯英文标题正常应至少共享一个单词；完全没有共同词时，字符级偶然相似不能算匹配
-    if re.fullmatch(r"[a-z0-9 ]+", na) and re.fullmatch(r"[a-z0-9 ]+", nb):
+    if ascii_pair:
         words_a = set(re.findall(r"[a-z0-9]+", str(a or "").lower()))
         words_b = set(re.findall(r"[a-z0-9]+", str(b or "").lower()))
         if words_a and words_b and not (words_a & words_b) and seq < 0.8:
             result = min(result, seq * 0.6)
-    return result
+    return min(result, fuzzy_cap)
 
 
 def _lang_rank(lang: str, languages: list[str]) -> tuple[int, bool]:
@@ -138,6 +197,10 @@ def score_candidate(
         mt = (mt or "").strip()
         if mt and mt not in media_titles:
             media_titles.append(mt)
+    # 片名本身包含的数字（如《1917》《Blade Runner 2049》）不是发布年份，判断年份冲突时排除。
+    title_years: set[int] = set()
+    for mt in media_titles:
+        title_years |= _year_tokens(mt)
     ts = max((title_similarity(mt, cand_title) for mt in media_titles), default=0.0)
     # 有些结果标题不完整，但发布名里包含片名/别名
     for t in texts[:4]:
@@ -174,11 +237,13 @@ def score_candidate(
             else:
                 return reject(f"年份不符（{cand.year} ≠ {media.year}）")
         else:
-            years = _year_tokens(full_text)
+            years = _year_tokens(full_text) - title_years
             if media.year in years:
                 year_score = 16.0
             elif not media.is_tv and years and all(abs(y - media.year) > 1 for y in years):
-                year_score = -6.0
+                # 候选发布名里明确出现了其它年份（如《Dune》2021 遇到 Dune.1984），不能再自动下载
+                listed = "/".join(str(y) for y in sorted(years))
+                return reject(f"年份不符（{listed} ≠ {media.year}）")
         score += year_score
         detail["year"] = year_score
 
@@ -201,12 +266,17 @@ def score_candidate(
             episodes.add(cand.episode)
         # SubDL 只展示部分包内文件名，真正的集号在解包后核对。
         full_season = bool((cand.ref or {}).get("full_season"))
+        range_hit = any((rs is None or rs == target_s) and a <= target_e <= b for rs, a, b in info["ranges"])
         if target_e is None or full_season:
             marked = seasons | {s for s, _ in pairs}
             if media.season is not None and marked and target_s not in marked:
                 return reject("季数不符")
             if full_season or target_s in marked:
                 episode_score = 8.0
+        elif range_hit:
+            # 如 S01E01-E12 这类合集跨度：目标集在范围内，按整季包处理
+            episode_score = 8.0
+            detail["pack"] = True
         elif pairs:
             if (target_s, target_e) not in pairs:
                 return reject(f"季集不符（应为 S{target_s:02d}E{target_e:02d}）")

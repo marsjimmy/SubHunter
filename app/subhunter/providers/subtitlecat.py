@@ -12,7 +12,7 @@ from ..httpclient import NetworkError
 from ..matcher import Candidate, title_similarity
 from ..parser import MediaInfo
 from ..util import clean_text, normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
 
 _SUFFIX_LANG = {
     "en": "en", "eng": "en", "zh-cn": "zh-Hans", "zh": "zh-Hans", "chs": "zh-Hans", "zh-hans": "zh-Hans",
@@ -85,7 +85,12 @@ class SubtitleCatProvider(Provider):
         scored.sort(key=lambda x: x[0], reverse=True)
 
         candidates: list[Candidate] = []
-        for _score, it in scored[:6]:
+        fetched = 0
+        for _score, it in scored:
+            # 前 6 个详情页没有符合语言/格式的字幕时继续往后找，避免漏掉排位靠后的可用字幕
+            if fetched >= 12 or (fetched >= 6 and candidates):
+                break
+            fetched += 1
             try:
                 detail = self.get(it["href"])
             except NetworkError:
@@ -104,7 +109,7 @@ class SubtitleCatProvider(Provider):
                 language = _SUFFIX_LANG.get(suffix) or (normalize_lang(suffix) if suffix else "en")
                 if language == "other" and not suffix:
                     language = "en"
-                if wanted and language not in wanted:
+                if not language_wanted(language, wanted):
                     continue
                 candidates.append(Candidate(
                     provider=self.id,
@@ -113,7 +118,7 @@ class SubtitleCatProvider(Provider):
                     release_name=it["label"],
                     release_names=[it["label"]],
                     language=language,
-                    language_label={"zh-Hans": "简体中文", "zh-Hant": "繁体中文", "en": "英文", "ja": "日文", "ko": "韩文"}.get(language, suffix or language),
+                    language_label={"zh-Hans": "简体中文", "zh-Hant": "繁体中文", "zh-Bi": "双语字幕", "en": "英文", "ja": "日文", "ko": "韩文"}.get(language, suffix or language),
                     fmt="srt",
                     page_url=page_url,
                     note="SubtitleCat 直链 SRT",

@@ -9,6 +9,7 @@
     skipped: { label: "已跳过", cls: "gray" },
     not_found: { label: "未找到", cls: "amber" },
     failed: { label: "失败", cls: "red" },
+    cancelled: { label: "已取消", cls: "gray" },
     ignored: { label: "已忽略", cls: "gray" },
   };
   const VIEW_TITLES = {
@@ -34,6 +35,7 @@
     tasks: {
       status: "all", kind: "", query: "", sort: "updated_desc", page: 1, pageSize: 30,
       data: null, loading: false, reload: false, error: "",
+      selected: new Set(), cancelling: false,
     },
     providers: { items: null, loading: false, tests: {} },
     settingsMeta: null,
@@ -267,7 +269,7 @@
     const st = state.stats;
     if (!st) return;
     const v = $("#versionText");
-    if (v) v.textContent = `v${st.version || "1.0.9"}`;
+    if (v) v.textContent = `v${st.version || "1.1.0"}`;
     const badge = $("#navPendingBadge");
     const pending = (st.counts && st.counts.pending) || 0;
     if (pending > 0) {
@@ -523,11 +525,66 @@
     return p.toString();
   }
 
+  function taskRowIds() {
+    return ((state.tasks.data && state.tasks.data.items) || []).map((r) => String(r.id));
+  }
+
+  // 只保留当前页仍存在的勾选项，切换页签、翻页或任务状态变化后不会残留隐藏选择。
+  function pruneTaskSelection() {
+    const ids = new Set(taskRowIds());
+    for (const id of Array.from(state.tasks.selected)) {
+      if (!ids.has(String(id))) state.tasks.selected.delete(id);
+    }
+  }
+
+  function syncTaskSelection() {
+    const items = (state.tasks.data && state.tasks.data.items) || [];
+    const total = items.length;
+    let checked = 0;
+    $$("#tasksTable .task-check").forEach((box) => {
+      const on = state.tasks.selected.has(String(box.dataset.id));
+      box.checked = on;
+      if (on) checked += 1;
+      const tr = box.closest("tr");
+      if (tr) tr.classList.toggle("selected", on);
+    });
+    const all = $("#taskAllCheck");
+    if (all) {
+      all.checked = total > 0 && checked === total;
+      all.indeterminate = checked > 0 && checked < total;
+      all.disabled = total === 0;
+    }
+    const btnAll = $("#taskSelectAllBtn");
+    if (btnAll) {
+      btnAll.textContent = total > 0 && checked === total ? "取消全选" : "全选";
+      btnAll.disabled = total === 0;
+    }
+    const btnCancel = $("#taskCancelBtn");
+    if (btnCancel) {
+      btnCancel.disabled = checked === 0 || state.tasks.cancelling;
+      btnCancel.textContent = checked ? `批量取消（${checked}）` : "批量取消";
+    }
+  }
+
+  function setAllTasksSelected(select) {
+    const ids = taskRowIds();
+    ids.forEach((id) => {
+      if (select) state.tasks.selected.add(id);
+      else state.tasks.selected.delete(id);
+    });
+    syncTaskSelection();
+  }
+
+  function allTasksSelected() {
+    const ids = taskRowIds();
+    return ids.length > 0 && ids.every((id) => state.tasks.selected.has(id));
+  }
+
   function renderTasksShell(root, keepData) {
     const counts = (state.tasks.data && state.tasks.data.counts) || (state.stats && state.stats.counts) || {};
     const tabs = [
       ["all", "全部"], ["pending", "待处理"], ["downloaded", "已下载"], ["not_found", "未找到"],
-      ["failed", "失败"], ["skipped", "已跳过"], ["ignored", "已忽略"],
+      ["failed", "失败"], ["skipped", "已跳过"], ["cancelled", "已取消"], ["ignored", "已忽略"],
     ];
     root.innerHTML = `
       <div class="tabs" id="taskTabs">
@@ -553,6 +610,8 @@
           <button class="btn" data-action="tasks-refresh">刷新</button>
           <button class="btn" data-action="tasks-retry-failed" title="重试全部失败任务">重试失败${(counts.failed || 0) ? `（${counts.failed}）` : ""}</button>
           <button class="btn" data-action="tasks-retry-not-found" title="重新搜索所有未找到字幕的任务">重试未找到${(counts.not_found || 0) ? `（${counts.not_found}）` : ""}</button>
+          <button class="btn" id="taskSelectAllBtn" data-action="tasks-select-all" title="全选 / 取消全选当前页任务">全选</button>
+          <button class="btn btn-danger" id="taskCancelBtn" data-action="tasks-cancel-selected" title="取消勾选的排队中或搜索中任务" disabled>批量取消</button>
         </div>
         <div id="tasksTable"><div class="loading">正在加载任务…</div></div>
         <div id="tasksPager"></div>
@@ -580,6 +639,7 @@
       if (query !== tasksQueryString()) return;
       state.tasks.data = data;
       state.tasks.error = "";
+      pruneTaskSelection();
       if (state.view === "tasks") {
         fillTasksTable();
         // 更新标签计数
@@ -622,13 +682,15 @@
         <div class="small" style="margin-top:6px">${state.tasks.query || state.tasks.status !== "all" ? "试试切换筛选条件" : "添加媒体目录并保存后会自动扫描"}</div>
       </div>`;
     } else {
-      host.innerHTML = `<div class="table-wrap"><table class="tbl responsive">
+      host.innerHTML = `<div class="table-wrap"><table class="tbl responsive task-tbl">
         <thead><tr>
+          <th class="col-check"><input type="checkbox" id="taskAllCheck" aria-label="全选当前页任务" title="全选 / 取消全选当前页"></th>
           <th>媒体</th><th>状态</th><th>匹配分</th><th>字幕库</th><th>字幕文件 / 说明</th><th>操作</th>
         </tr></thead>
         <tbody>${items.map(taskRowHtml).join("")}</tbody>
       </table></div>`;
     }
+    syncTaskSelection();
     if (pager) {
       const total = data.total || 0;
       const page = data.page || 1;
@@ -665,6 +727,8 @@
       subCell = `<span class="muted small">正在搜索…</span>`;
     } else if (r.status === "pending") {
       subCell = `<span class="muted small">排队中</span>`;
+    } else if (r.status === "cancelled") {
+      subCell = `<span class="muted small">已取消搜索，可点击「重试」重新搜索</span>`;
     } else if (r.error) {
       subCell = `<div class="err-text">${esc(r.error.slice(0, 150))}</div>`;
     } else {
@@ -673,7 +737,15 @@
     const ignoreBtn = r.status === "ignored"
       ? `<button class="btn btn-sm" data-action="task-unignore" data-id="${r.id}">恢复</button>`
       : `<button class="btn btn-sm" data-action="task-ignore" data-id="${r.id}">忽略</button>`;
-    return `<tr>
+    const cancellable = r.status === "pending" || r.status === "searching";
+    const cancelBtn = cancellable
+      ? `<button class="btn btn-sm btn-danger" data-action="task-cancel" data-id="${r.id}" title="取消该任务；正在搜索的任务会立即停止且不会写入字幕">取消</button>`
+      : `<button class="btn btn-sm" data-action="task-cancel" data-id="${r.id}" disabled title="仅排队中或搜索中的任务可以取消">取消</button>`;
+    const selected = state.tasks.selected.has(String(r.id));
+    return `<tr data-id="${r.id}" class="${selected ? "selected" : ""}">
+      <td class="col-check no-label">
+        <input type="checkbox" class="task-check" data-id="${r.id}" ${selected ? "checked" : ""} aria-label="选择任务 ${esc(r.title || r.filename)}">
+      </td>
       <td data-label="媒体" class="no-label">
         <div class="media-cell">
           <span class="mtitle">${esc(r.title || r.filename)}</span>
@@ -690,6 +762,7 @@
           <button class="btn btn-sm" data-action="task-detail" data-id="${r.id}">详情</button>
           <button class="btn btn-sm" data-action="task-search" data-id="${r.id}">搜字幕</button>
           <button class="btn btn-sm btn-primary" data-action="task-retry" data-id="${r.id}">重试</button>
+          ${cancelBtn}
           ${ignoreBtn}
         </div>
       </td>
@@ -801,6 +874,46 @@
       if (state.view === "tasks") loadTasks(true);
       else if (state.view === "dashboard") loadRecentLogs();
     } catch (err) { toast(err.message, "err"); }
+  }
+
+  async function cancelTask(id) {
+    try {
+      const data = await api("POST", `/api/tasks/${id}/cancel`);
+      if (data.cancelled) toast("已取消任务，正在进行的搜索不会写入字幕", "ok");
+      else toast(data.message || "任务当前不在搜索队列中，无法取消", "info");
+      await refreshStats();
+      if (state.view === "tasks") loadTasks(true);
+    } catch (err) { toast(err.message, "err"); }
+  }
+
+  async function cancelSelectedTasks() {
+    if (state.tasks.cancelling) return;
+    const ids = Array.from(state.tasks.selected);
+    if (!ids.length) { toast("请先勾选要取消的任务", "info"); return; }
+    const items = (state.tasks.data && state.tasks.data.items) || [];
+    const active = items.filter((r) => state.tasks.selected.has(String(r.id)) && (r.status === "pending" || r.status === "searching"));
+    const ok = await confirmDialog(
+      "批量取消任务",
+      `取消选中的 <b>${ids.length}</b> 个任务？<br>其中 <b>${active.length}</b> 个正在排队或搜索，将立即停止且不会写入字幕；已下载的字幕不受影响。`,
+      "取消任务", true
+    );
+    if (!ok) return;
+    state.tasks.cancelling = true;
+    syncTaskSelection();
+    try {
+      const data = await api("POST", "/api/tasks/cancel", { ids: ids.map(Number) });
+      (data.ids || []).forEach((id) => state.tasks.selected.delete(String(id)));
+      const skipped = data.skipped ? `，跳过 ${data.skipped} 个非搜索中任务` : "";
+      if (data.cancelled) toast(`已取消 ${data.cancelled} 个任务${skipped}`, "ok");
+      else toast(`没有可取消的任务${skipped}`, "info");
+      await refreshStats();
+      if (state.view === "tasks") loadTasks(true);
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      state.tasks.cancelling = false;
+      if (state.view === "tasks") syncTaskSelection();
+    }
   }
 
   async function ignoreTask(id, ignore) {
@@ -1793,11 +1906,14 @@
         case "tasks-retry-failed": retryGroup("failed"); break;
         case "tasks-retry-failed-modal": retryGroup("failed", true); break;
         case "tasks-retry-not-found": retryGroup("not_found"); break;
+        case "tasks-select-all": setAllTasksSelected(!allTasksSelected()); break;
+        case "tasks-cancel-selected": cancelSelectedTasks(); break;
         case "task-detail": openTaskDetail(id); break;
         case "task-retry": retryTask(id, false); break;
         case "task-retry-full":
         case "task-detail-full": retryTask(id, true); break;
         case "task-detail-retry": retryTask(id, false); break;
+        case "task-cancel": if (!el.disabled) cancelTask(id); break;
         case "task-ignore": ignoreTask(id, true); break;
         case "task-unignore": ignoreTask(id, false); break;
         case "task-delete": deleteTask(id); break;
@@ -1925,6 +2041,14 @@
       if (!t) return;
       if (t.id === "taskKind") { state.tasks.kind = t.value; state.tasks.page = 1; loadTasks(); return; }
       if (t.id === "taskSort") { state.tasks.sort = t.value; state.tasks.page = 1; loadTasks(); return; }
+      if (t.id === "taskAllCheck") { setAllTasksSelected(!!t.checked); return; }
+      if (t.classList && t.classList.contains("task-check")) {
+        const tid = String(t.dataset.id);
+        if (t.checked) state.tasks.selected.add(tid);
+        else state.tasks.selected.delete(tid);
+        syncTaskSelection();
+        return;
+      }
       if (t.id === "logLevel") { state.logs.level = t.value; loadLogs(); return; }
       if (t.id === "logCategory") { state.logs.category = t.value; loadLogs(); return; }
       if (t.id === "logAuto") { state.logs.auto = t.checked; return; }

@@ -11,7 +11,7 @@ from ..matcher import Candidate, title_similarity
 from ..episodes import ORDINALS, markers
 from ..parser import MediaInfo
 from ..util import clean_text, normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
 
 _SLUG_LANG_MAP = {
     "chinese-bg-code": "zh-Hans",
@@ -156,10 +156,8 @@ class Subf2mProvider(Provider):
                 language = _LABEL_LANG_MAP.get(lang_label.strip().lower(), "other")
             else:
                 language = normalize_lang(lang_label)
-            if wanted and language not in wanted:
-                # 双语结果：若未偏好双语但接受简/繁中，也保留（评分阶段处理）
-                if not (language == "zh-Bi" and ("zh-Hans" in wanted or "zh-Hant" in wanted)):
-                    continue
+            if not language_wanted(language, wanted):
+                continue
             releases = []
             m_rel = re.search(r"<ul class='scrolllist'>(.*?)</ul>", block, re.S)
             if m_rel:

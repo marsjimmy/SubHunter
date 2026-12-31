@@ -55,7 +55,8 @@ class SubDLProvider(Provider):
                     if uf.get("release_name"):
                         unpack_names.append(str(uf["release_name"]))
             release_names = [x for x in [release_name, name] + unpack_names[:8] if x]
-            cand_lang = lang
+            # SubDL 的 ZH 查询同时包含简/繁结果，不能直接当成双语字幕，只有文件名等有双语线索时才标 zh-Bi
+            cand_lang = "zh-Hans" if lang == "zh-Bi" else lang
             # 根据文件名/发布名识别双语
             joined = " ".join(release_names)
             if re.search(r"(?i)双语|雙語|bilingual|chs[&._-]?eng|简英|繁英|中英|zh[._-]?bi", joined):

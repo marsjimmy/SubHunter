@@ -61,8 +61,12 @@ STATUS_LABELS = {
     "skipped": "已跳过",
     "not_found": "未找到",
     "failed": "失败",
+    "cancelled": "已取消",
     "ignored": "已忽略",
 }
+
+# 只有排队中或搜索中的任务可以取消；取消后立即停止搜索，且不会再写入字幕。
+CANCELLABLE_STATUSES = ("pending", "searching")
 
 _LANG_VARIANTS = {
     "zh-Hans": {"zh-Hans", "zh-Bi", "zh"},
@@ -676,7 +680,8 @@ class Engine:
             updates: dict[str, Any] = {"last_scan_at": now}
             status = rec.get("status") or "pending"
             queued = False
-            if status == "ignored":
+            if status in ("ignored", "cancelled"):
+                # 已忽略或已手动取消的任务不随扫描自动复活，需要手动重试。
                 self.db.update_media(mid, **updates)
                 return False
 
@@ -1437,6 +1442,86 @@ class Engine:
         """把当前所有「未找到」任务重新加入队列（用于升级搜索规则/补全别名后重新搜索，不影响已下载任务）。"""
         return self._retry_tasks_by_status("not_found", "未找到")
 
+    def _cancel_locked(self, mid: int) -> dict[str, Any]:
+        """在 _register_lock 内把任务标记为已取消。调用方需持有 self._register_lock。"""
+        # worker 把 pending 改为 searching 时没有持有 _register_lock，
+        # 因此用 expected_status 条件更新，并在状态变化时重读重试。
+        for _ in range(5):
+            rec = self.db.get_media(mid)
+            if not rec:
+                raise ValueError("媒体任务不存在")
+            status = rec["status"]
+            if status not in CANCELLABLE_STATUSES:
+                if status == "downloaded":
+                    msg = "任务已下载完成，无法取消"
+                elif status == "cancelled":
+                    msg = "任务已经是取消状态"
+                else:
+                    msg = "任务当前不在搜索队列中，无法取消"
+                return {"ok": True, "id": mid, "cancelled": False, "status": status, "message": msg}
+            if self.db.update_media(
+                mid, expected_status=status, status="cancelled", force=0, error="已手动取消",
+            ):
+                # 状态已变为 cancelled 并提交。worker 后续的 update() 均带
+                # expected_status="searching"，且写入字幕前会在 _register_lock 内
+                # 再次校验状态，因此取消成功后不会再写入字幕。
+                return {"ok": True, "id": mid, "cancelled": True, "status": "cancelled",
+                        "filename": rec["filename"]}
+        rec = self.db.get_media(mid)
+        status = rec["status"] if rec else ""
+        return {"ok": True, "id": mid, "cancelled": False, "status": status,
+                "message": "任务状态刚刚发生变化，请稍后重试"}
+
+    def cancel_task(self, media_id: int) -> dict[str, Any]:
+        """取消单个排队中或搜索中的任务；正在进行的搜索会被中止且不会写入字幕。"""
+        mid = int(media_id)
+        with self._register_lock:
+            res = self._cancel_locked(mid)
+        name = res.pop("filename", "")
+        if res.get("cancelled"):
+            self._log("info", "task", f"已取消任务：{name}")
+        return res
+
+    def cancel_tasks(self, media_ids: list[Any]) -> dict[str, Any]:
+        """批量取消任务，返回实际取消数量、跳过数量与成功的任务 ID。"""
+        ids: list[int] = []
+        seen: set[int] = set()
+        for raw in media_ids or []:
+            try:
+                mid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0 and mid not in seen:
+                seen.add(mid)
+                ids.append(mid)
+        if not ids:
+            raise ValueError("请选择要取消的任务")
+        if len(ids) > 500:
+            raise ValueError("一次最多取消 500 个任务")
+        cancelled_ids: list[int] = []
+        skipped = 0
+        names: list[str] = []
+        with self._register_lock:
+            for mid in ids:
+                try:
+                    res = self._cancel_locked(mid)
+                except ValueError:
+                    skipped += 1
+                    continue
+                if res.get("cancelled"):
+                    cancelled_ids.append(mid)
+                    names.append(res.get("filename", ""))
+                else:
+                    skipped += 1
+        if cancelled_ids:
+            self._log(
+                "info", "task",
+                f"批量取消任务 {len(cancelled_ids)} 个" + (f"，跳过 {skipped} 个" if skipped else ""),
+                "、".join(names[:10]) + ("…" if len(names) > 10 else ""),
+            )
+        return {"ok": True, "cancelled": len(cancelled_ids), "skipped": skipped,
+                "total": len(ids), "ids": cancelled_ids}
+
     def ignore_task(self, media_id: int) -> dict[str, Any]:
         rec = self.db.get_media(int(media_id))
         if not rec:
@@ -1565,6 +1650,7 @@ class Engine:
                 "skipped": counts.get("skipped", 0),
                 "not_found": counts.get("not_found", 0),
                 "failed": counts.get("failed", 0),
+                "cancelled": counts.get("cancelled", 0),
                 "ignored": counts.get("ignored", 0),
             },
             "downloaded_today": self.db.downloaded_today(),

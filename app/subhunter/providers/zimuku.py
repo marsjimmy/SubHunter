@@ -7,11 +7,93 @@ import urllib.parse
 from typing import Any
 
 from ..httpclient import NetworkError
+from ..htmltree import Node, parse_html
 from ..matcher import Candidate, title_similarity
 from ..parser import MediaInfo, has_cjk
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
 
 _BLOCK_HINTS = ("网站访问认证", "访问认证", "yunsuo", "安全验证", "人机验证", "请开启javascript", "cloudflare", "captcha")
+
+_DL_LINK_RE = re.compile(r"(?:/dld/|/download/|/subs/)", re.I)
+_QUOTED_URL_RE = re.compile(r"""['"]([^'"]*(?:/dld/|/download/|/subs/)[^'"]*)['"]""", re.I)
+_TOKEN_URL_RE = re.compile(r"""([^\s'\"<>]*(?:/dld/|/download/|/subs/)[^\s'\"<>]*)""", re.I)
+_ITEM_FILE_RE = re.compile(r"\.(?:srt|ass|ssa|sup|zip|rar|7z)(?![a-z0-9])", re.I)
+_ITEM_LANG_RE = re.compile(
+    r"简体|繁体|簡體|繁體|简中|簡中|繁中|双语|雙語|中英|简英|簡英|繁英|中字|中文|英文|英语|英語|"
+    r"日文|日本語|日语|日語|韩文|韩语|韓語|韓文|"
+    r"(?<![a-z0-9])(?:chs|cht|zh[-_]?(?:cn|tw|hk|hans|hant)|big5|eng|jpn|kor)(?![a-z0-9])",
+    re.I,
+)
+_ITEM_META_RE = re.compile(
+    r"(?:19|20)\d{2}-\d{2}-\d{2}|"
+    r"\d+(?:\.\d+)?\s*(?:KB|MB|GB)(?![a-z])|"
+    r"(?<![a-z0-9])(?:SRT|ASS|SSA|SUP)(?![a-z0-9])|"
+    r"\d+\s*(?:次下载|人下载)",
+    re.I,
+)
+_CONTAINER_STOP_TAGS = frozenset({
+    "table", "tbody", "thead", "tfoot", "ul", "ol", "dl", "main", "body", "html", "#root",
+})
+_CONTAINER_STOP_CLASSES = frozenset({"container", "container-fluid", "wrapper", "wrap", "main", "page", "content"})
+
+_ZH_BI_RE = re.compile(
+    r"双语|雙語|中英|简英|簡英|繁英|"
+    r"(?:简体|简中|繁体|繁中|簡體|繁體)\s*[/&+、|]\s*(?:英文|英语|英語)|"
+    r"(?:英文|英语|英語)\s*[/&+、|]\s*(?:简体|简中|繁体|繁中|簡體|繁體)|"
+    r"(?<![a-z0-9])(?:chs|cht|zh[-_]?(?:cn|tw|hk|hans|hant)|sc|tc)\s*[&+._-]\s*(?:eng|en)(?![a-z0-9])|"
+    r"(?<![a-z0-9])(?:eng|en)\s*[&+._-]\s*(?:chs|cht|zh[-_]?(?:cn|tw|hk|hans|hant)|sc|tc)(?![a-z0-9])",
+    re.I,
+)
+_ZH_HANS_RE = re.compile(
+    r"简体|簡體|简中|簡中|简字|简英|简体中文|简\b|簡\b|"
+    r"(?<![a-z0-9])(?:chs|zh[-_]?cn|zh[-_]?hans|gb2312|gbk|gb18030)(?![a-z0-9])",
+    re.I,
+)
+_ZH_HANT_RE = re.compile(
+    r"繁体|繁體|繁中|繁體中文|繁体中文|繁\b|"
+    r"(?<![a-z0-9])(?:cht|zh[-_]?tw|zh[-_]?hk|zh[-_]?hant|big5)(?![a-z0-9])",
+    re.I,
+)
+_EN_RE = re.compile(r"英文|英语|英語|english|(?<![a-z0-9])(?:eng|en)(?![a-z0-9])", re.I)
+_JA_RE = re.compile(r"日文|日语|日語|日本語|japanese|(?<![a-z0-9])(?:jpn|ja)(?![a-z0-9])", re.I)
+_KO_RE = re.compile(r"韩文|韩语|韓文|韓語|korean|(?<![a-z0-9])(?:kor|ko)(?![a-z0-9])", re.I)
+_NAME_FULL_RE = re.compile(r"^.{0,120}?\.(?:srt|ass|ssa|sup|zip|rar|7z)$", re.I)
+_NAME_SEARCH_RE = re.compile(r'([^<>"\n]{2,120}\.(?:srt|ass|ssa|sup|zip|rar|7z))(?![a-z0-9])', re.I)
+
+
+def _count_links(node: Node, link_ids: set[int]) -> int:
+    return sum(1 for n in node.iter_nodes() if id(n) in link_ids)
+
+
+def _pick_item_container(anchor: Node, link_ids: set[int]) -> Node:
+    """从下载链接向上找到属于该条目的最小容器（避免把相邻条目的语言/格式带进来）。"""
+    chain = [anchor]
+    cur = anchor
+    while True:
+        parent = cur.parent
+        if parent is None or parent.tag in _CONTAINER_STOP_TAGS:
+            break
+        if parent.classes & _CONTAINER_STOP_CLASSES:
+            break
+        if _count_links(parent, link_ids) != 1:
+            break
+        if len(parent.text(" ")) > 2400:
+            break
+        chain.append(parent)
+        cur = parent
+    # 优先取“包含文件名/语言+元信息”的最外层祖先（一行或一张条目卡片）
+    for node in reversed(chain):
+        if node is anchor:
+            continue
+        text = node.text(" ")
+        if _ITEM_FILE_RE.search(text):
+            return node
+        if _ITEM_LANG_RE.search(text) and _ITEM_META_RE.search(text):
+            return node
+    for node in reversed(chain):
+        if node.tag in ("tr", "li", "article", "dd", "section", "div", "td"):
+            return node
+    return chain[-1] if len(chain) > 1 else anchor
 
 
 class ZimukuProvider(Provider):
@@ -89,9 +171,7 @@ class ZimukuProvider(Provider):
                 page_title = re.sub(r"\s*[-_|].*字幕.*$", "", html_lib.unescape(m_title.group(1))).strip() or page_title
             for item in self._parse_detail(detail_text, detail_url):
                 language = item["language"]
-                if wanted and language not in wanted and not (
-                    language == "zh-Bi" and ("zh-Hans" in wanted or "zh-Hant" in wanted)
-                ):
+                if not language_wanted(language, wanted):
                     continue
                 out.append(Candidate(
                     provider=self.id,
@@ -152,76 +232,144 @@ class ZimukuProvider(Provider):
 
     @staticmethod
     def _detect_lang(block: str) -> tuple[str, str]:
-        low = block.lower()
-        if re.search(r"双语|雙語|中英|简英|繁英|chs[&._-]?eng", low):
+        if _ZH_BI_RE.search(block):
             return "zh-Bi", "双语字幕"
-        if re.search(r"zh-cn|简中|简体|简\b|chs|gb", low) or "zh-cn" in low:
+        if _ZH_HANS_RE.search(block):
             return "zh-Hans", "简体中文"
-        if re.search(r"zh-tw|繁中|繁体|繁\b|cht|big5", low):
+        if _ZH_HANT_RE.search(block):
             return "zh-Hant", "繁体中文"
-        if re.search(r"eng|英文|英语|english", low):
+        if _EN_RE.search(block):
             return "en", "英文"
-        if re.search(r"jpn|日文|日语|japanese", low):
+        if _JA_RE.search(block):
             return "ja", "日文"
-        if re.search(r"kor|韩文|韩语|korean", low):
+        if _KO_RE.search(block):
             return "ko", "韩文"
         return "zh-Hans", "中文"
 
-    def _parse_detail(self, text: str, detail_url: str) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        # 下载链接形态：/dld/xxxx.html、/subs/xxxx、/download/xxx
-        pattern = re.compile(
-            r'<a[^>]+href="([^"]*(?:/dld/|/download/|/subs/)[^"]+)"[^>]*>(.*?)</a>',
-            re.S | re.I,
-        )
-        matches = list(pattern.finditer(text))
-        dom = self._domain()
-        for m in matches:
-            href = m.group(1).strip()
-            if href.startswith("javascript:") or href.startswith("#"):
+    @staticmethod
+    def _extract_download_url(value: str) -> str:
+        text = (value or "").strip()
+        if not text or not _DL_LINK_RE.search(text):
+            return ""
+        if text.lower().startswith(("javascript:", "#", "mailto:", "tel:")):
+            quoted = _QUOTED_URL_RE.search(text)
+            if not quoted:
+                return ""
+            text = quoted.group(1).strip()
+            if text.lower().startswith(("javascript:", "#")):
+                return ""
+            return text
+        quoted = _QUOTED_URL_RE.search(text)
+        if quoted:
+            return quoted.group(1).strip()
+        token = _TOKEN_URL_RE.search(text)
+        return token.group(1).strip() if token else ""
+
+    @classmethod
+    def _download_href(cls, node: Node) -> str:
+        if node.tag in ("script", "style", "noscript", "template"):
+            return ""
+        if node.tag == "a":
+            url = cls._extract_download_url(node.attr("href"))
+            if url:
+                return url
+        for key, value in node.attrs.items():
+            if key in ("href", "src"):
                 continue
-            if href.startswith("/"):
+            if key in ("onclick", "onmousedown", "onmouseup", "data-href", "data-url", "data-link", "data-download"):
+                url = cls._extract_download_url(value)
+                if url:
+                    return url
+        return ""
+
+    @staticmethod
+    def _detect_fmt(hay: str) -> str:
+        low = hay.lower()
+        if re.search(r"(?<![a-z0-9])(?:ass|ssa)(?![a-z0-9])", low):
+            return "ass"
+        if re.search(r"(?<![a-z0-9])sup(?![a-z0-9])", low):
+            return "sup"
+        return "srt"
+
+    @staticmethod
+    def _pick_name(pieces: list[str]) -> str:
+        for piece in pieces:
+            if len(piece) <= 124 and _NAME_FULL_RE.match(piece) and not re.search(r"下载|次", piece):
+                return piece
+        for piece in pieces:
+            m = _NAME_SEARCH_RE.search(piece)
+            if not m:
+                continue
+            name = re.sub(r"^.*?[：:]\s*", "", m.group(1).strip())
+            if name and "下载" not in name:
+                return name
+        return ""
+
+    def _parse_detail(self, text: str, detail_url: str) -> list[dict[str, Any]]:
+        root = parse_html(text)
+        dom = self._domain()
+        link_nodes: list[tuple[Node, str]] = []
+        seen: set[str] = set()
+        for node in root.iter_nodes():
+            raw = self._download_href(node)
+            if not raw:
+                continue
+            href = raw.strip()
+            if href.startswith("#") or href.lower().startswith("javascript:"):
+                continue
+            if href.startswith("//"):
+                href = urllib.parse.urlsplit(detail_url).scheme + ":" + href
+            elif href.startswith("/"):
                 href = dom + href
             elif not href.startswith("http"):
                 href = urllib.parse.urljoin(detail_url, href)
             if href in seen:
                 continue
             seen.add(href)
-            # 取链接前后片段判断语言、格式、下载量
-            start = max(0, m.start() - 900)
-            end = min(len(text), m.end() + 500)
-            block = text[start:end]
-            language, lang_label = self._detect_lang(block)
-            fmt = "srt"
-            if re.search(r"\.ass|>ass<|ass\.png|ass\.gif|/ass\.", block, re.I):
-                fmt = "ass"
-            elif re.search(r"\.sup|>sup<|sup\.png", block, re.I):
-                fmt = "sup"
+            link_nodes.append((node, href))
+        link_ids = {id(node) for node, _ in link_nodes}
+        items: list[dict[str, Any]] = []
+        for node, href in link_nodes:
+            # 只在“属于这条下载链接的容器”内判断语言/格式/名称，不再使用跨条目的字符窗口
+            container = _pick_item_container(node, link_ids)
+            pieces = container.pieces()
+            item_text = " ".join(pieces)
+            hay_parts = [item_text]
+            for sub in container.iter_nodes():
+                if sub.tag in ("img", "i", "span", "a", "button", "td"):
+                    for key in ("title", "alt", "src"):
+                        val = sub.attr(key)
+                        if val:
+                            hay_parts.append(val)
+            hay = " ".join(hay_parts)
+            language, lang_label = self._detect_lang(hay)
+            fmt = self._detect_fmt(hay)
             dl = 0
-            m_dl = re.search(r"(\d{1,6})\s*(?:次下载|下载)", block)
+            m_dl = re.search(r"(\d{1,6})\s*(?:次下载|下载)", item_text)
+            if not m_dl:
+                m_dl = re.search(r"下载\s*[：:]?\s*(\d{1,6})", item_text)
             if m_dl:
                 dl = int(m_dl.group(1))
-            m_name = re.search(r"([^<>\"]{2,120}\.(?:srt|ass|ssa|sup|zip|rar|7z))", block, re.I)
-            name = m_name.group(1).strip() if m_name else ""
-            note_m = re.search(r"(20\d{2}-\d{2}-\d{2})", block)
+            note_m = re.search(r"(20\d{2}-\d{2}-\d{2})", item_text)
             items.append({
                 "href": href,
                 "language": language,
                 "lang_label": lang_label,
                 "fmt": fmt,
                 "downloads": dl,
-                "name": name,
+                "name": self._pick_name(pieces),
                 "note": note_m.group(1) if note_m else "",
             })
-        # 兜底：详情页里很多站点的下载链接是 onclick="location.href='/dld/xxx'"
+            if len(items) >= 15:
+                break
+        # 兜底：链接由脚本拼接、无法在元素属性中定位时，只在匹配位置极小范围内判断
         if not items:
             for m in re.finditer(r"['\"](/(?:dld|download|subs)/[^'\"]+)['\"]", text):
                 href = m.group(1)
                 if href in seen:
                     continue
                 seen.add(href)
-                block = text[max(0, m.start() - 600): m.end() + 300]
+                block = text[max(0, m.start() - 240): m.end() + 160]
                 language, lang_label = self._detect_lang(block)
                 items.append({
                     "href": dom + href, "language": language, "lang_label": lang_label,

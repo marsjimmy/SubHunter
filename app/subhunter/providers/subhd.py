@@ -8,10 +8,14 @@ import urllib.parse
 from typing import Any
 
 from ..httpclient import NetworkError
+from ..htmltree import Node, parse_html
 from ..matcher import Candidate
 from ..parser import MediaInfo
 from ..util import clean_text, normalize_lang, parse_count
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
+
+_SID_RE = re.compile(r"/a/([A-Za-z0-9]+)")
+_CARD_STOP_TAGS = frozenset({"body", "html", "#root", "main", "table", "tbody", "ul", "ol"})
 
 
 class SubHDProvider(Provider):
@@ -195,9 +199,13 @@ class SubHDProvider(Provider):
     @staticmethod
     def _lang_of_labels(labels: list[str]) -> str:
         joined = " ".join(labels)
-        if "双语" in joined or "雙語" in joined or "中英" in joined:
+        if "双语" in joined or "雙語" in joined or "中英" in joined or "简英" in joined or "繁英" in joined or "簡英" in joined:
             return "zh-Bi"
-        if "简" in joined:
+        has_zh = any(("简" in x or "簡" in x or "繁" in x or "中" in x or "双" in x or "雙" in x) for x in labels)
+        has_en = any(("英" in x or "english" in x.lower()) for x in labels)
+        if has_zh and has_en:
+            return "zh-Bi"
+        if "简" in joined or "簡" in joined:
             return "zh-Hans"
         if "繁" in joined:
             return "zh-Hant"
@@ -207,58 +215,167 @@ class SubHDProvider(Provider):
                 return code
         return normalize_lang(joined)
 
+    @staticmethod
+    def _closest_card_block(anchor: Node, anchor_ids: set[int]) -> Node:
+        """页面没有可识别的卡片容器时，从标题链接向上找只包含这一条结果的块。"""
+        cur = anchor
+        best = anchor.parent or anchor
+        while True:
+            parent = cur.parent
+            if parent is None or parent.tag in _CARD_STOP_TAGS:
+                break
+            if sum(1 for n in parent.iter_nodes("a") if id(n) in anchor_ids) != 1:
+                break
+            if len(parent.text(" ")) > 2400:
+                break
+            best = parent
+            cur = parent
+            if any(n.has_classes("text-truncate", "py-2", "f11") or "view-text" in n.classes
+                   for n in parent.iter_nodes()):
+                break
+        return best
+
+    def _card_from_node(self, container: Node, anchor: Node | None = None) -> dict[str, Any] | None:
+        title_link = anchor
+        sid = ""
+        if title_link is not None:
+            m = _SID_RE.search(title_link.attr("href"))
+            sid = m.group(1) if m else ""
+        else:
+            fallback: tuple[Node, str] | None = None
+            for a in container.iter_nodes("a"):
+                m = _SID_RE.search(a.attr("href"))
+                if not m:
+                    continue
+                if "link-dark" in a.classes:
+                    title_link, sid = a, m.group(1)
+                    break
+                if fallback is None:
+                    fallback = (a, m.group(1))
+            if title_link is None and fallback is not None:
+                title_link, sid = fallback
+        if title_link is None or not sid:
+            return None
+        title = clean_text(title_link.text(" "))
+        release = ""
+        for node in container.iter_nodes():
+            if "view-text" in node.classes:
+                release = clean_text(node.text(" "))
+                break
+        labels_scope = container
+        for node in container.iter_nodes():
+            if node.has_classes("text-truncate", "py-2", "f11"):
+                labels_scope = node
+                break
+        lang_labels: list[str] = []
+        fmts: list[str] = []
+        source_label = ""
+        for span in labels_scope.iter_nodes("span"):
+            cls = span.classes
+            text = clean_text(span.text(" "))
+            if not text:
+                continue
+            if "p-1" in cls and "fw-bold" in cls:
+                lang_labels.append(text)
+            if "p-1" in cls and "text-secondary" in cls:
+                fmts.append(text.lower())
+            if "rounded" in cls and "text-white" in cls and not source_label:
+                source_label = text
+        fmt = "srt"
+        if fmts:
+            f = fmts[0]
+            if f in ("ass", "ssa"):
+                fmt = "ass"
+            elif "sup" in f:
+                fmt = "sup"
+            elif f == "sub":
+                fmt = "sub"
+        downloads = 0
+        counts = [
+            clean_text(s.text(" "))
+            for s in container.iter_nodes("span")
+            if s.has_classes("align-text-top", "me-3")
+        ]
+        counts = [c for c in counts if c]
+        if counts:
+            downloads = parse_count(counts[-1])
+        uploader = ""
+        for a in container.iter_nodes("a"):
+            if a.attr("href").startswith("/u/"):
+                uploader = clean_text(a.text(" "))
+                if uploader:
+                    break
+        date = ""
+        for t in container.iter_nodes("time"):
+            dt = t.attr("datetime")
+            if dt:
+                date = dt[:10]
+                break
+        if not date:
+            for t in container.iter_nodes("time"):
+                txt = clean_text(t.text(" "))
+                if re.match(r"\d{4}-\d{2}-\d{2}", txt):
+                    date = txt[:10]
+                    break
+        return {
+            "sid": sid,
+            "title": title,
+            "release": release,
+            "language": self._lang_of_labels(lang_labels),
+            "lang_labels": lang_labels,
+            "fmt": fmt,
+            "downloads": downloads,
+            "uploader": uploader,
+            "date": date,
+            "source_label": source_label,
+        }
+
     def _parse_cards(self, text: str) -> list[dict[str, Any]]:
+        root = parse_html(text)
+        card_nodes: list[Node] = []
+        for node in root.iter_nodes():
+            if node.tag != "div":
+                continue
+            cls = node.classes
+            if "bg-white" in cls and "rounded-3" in cls and ("shadow-sm" in cls or "mb-4" in cls):
+                card_nodes.append(node)
+        # 只保留最外层卡片容器，避免嵌套的同名 div 被当作两张卡片
+        card_ids = {id(n) for n in card_nodes}
         cards: list[dict[str, Any]] = []
-        anchor_re = re.compile(
-            r'<a class="link-dark align-middle" href=\'/a/([A-Za-z0-9]+)\'[^>]*>(.*?)</a>', re.S
-        )
-        anchors = list(anchor_re.finditer(text))
-        for idx, m in enumerate(anchors):
-            sid = m.group(1)
-            title = clean_text(re.sub(r"<[^>]+>", " ", m.group(2)))
-            start = m.start()
-            end = anchors[idx + 1].start() if idx + 1 < len(anchors) else min(len(text), start + 6000)
-            # 卡片边界：下一个 bg-white 卡片容器或下一个 anchor
-            next_card = text.find('<div class="bg-white shadow-sm rounded-3 mb-4">', m.end())
-            if next_card != -1 and next_card < end:
-                end = next_card
-            block = text[start:end]
-            release = ""
-            rel_m = re.search(r'<div class="view-text text-secondary">\s*<a[^>]*>(.*?)</a>', block, re.S)
-            if rel_m:
-                release = clean_text(re.sub(r"<[^>]+>", " ", rel_m.group(1)))
-            labels_block_m = re.search(r'<div class="text-truncate py-2 f11">(.*?)</div>', block, re.S)
-            lang_labels: list[str] = []
-            fmt = "srt"
-            source_label = ""
-            if labels_block_m:
-                lb = labels_block_m.group(1)
-                lang_labels = [clean_text(x) for x in re.findall(r'<span class="p-1 fw-bold">(.*?)</span>', lb, re.S)]
-                fmts = [clean_text(x).lower() for x in re.findall(r'<span class="p-1 text-secondary">(.*?)</span>', lb, re.S)]
-                if fmts:
-                    f = fmts[0]
-                    fmt = "ass" if f == "ass" else ("sup" if "sup" in f else ("sub" if f == "sub" else "srt"))
-                src_m = re.search(r'<span class="rounded p-1 me-1 text-white"[^>]*>(.*?)</span>', lb, re.S)
-                if src_m:
-                    source_label = clean_text(src_m.group(1))
-            downloads = 0
-            counts = re.findall(r'<span class="align-text-top me-3">\s*([\d.,]+[kKmMwW万]?)\s*</span>', block)
-            if counts:
-                downloads = parse_count(counts[-1])
-            uploader = ""
-            up_m = re.search(r'<a class="fw-bold text-dark" href=\'/u/[^\']*\'[^>]*>(.*?)</a>', block, re.S)
-            if up_m:
-                uploader = clean_text(re.sub(r"<[^>]+>", " ", up_m.group(1)))
-            date = ""
-            dt_m = re.search(r'<time datetime="([^"]+)"', block)
-            if dt_m:
-                date = dt_m.group(1)[:10]
-            language = self._lang_of_labels(lang_labels)
-            cards.append({
-                "sid": sid, "title": title, "release": release, "language": language,
-                "lang_labels": lang_labels, "fmt": fmt, "downloads": downloads, "uploader": uploader,
-                "date": date, "source_label": source_label,
-            })
+        seen_sids: set[str] = set()
+        for node in card_nodes:
+            parent = node.parent
+            nested = False
+            while parent is not None:
+                if id(parent) in card_ids:
+                    nested = True
+                    break
+                parent = parent.parent
+            if nested:
+                continue
+            card = self._card_from_node(node)
+            if card and card["sid"] not in seen_sids:
+                seen_sids.add(card["sid"])
+                cards.append(card)
+        if cards:
+            return cards
+        # 兜底：卡片容器 class 改名时按标题链接定位最近的结果块（仍只取该块内部内容）
+        anchors: list[tuple[Node, str]] = []
+        for a in root.iter_nodes("a"):
+            if "link-dark" not in a.classes:
+                continue
+            m = _SID_RE.search(a.attr("href"))
+            if m:
+                anchors.append((a, m.group(1)))
+        anchor_ids = {id(a) for a, _ in anchors}
+        for a, sid in anchors:
+            if sid in seen_sids:
+                continue
+            block = self._closest_card_block(a, anchor_ids)
+            card = self._card_from_node(block, anchor=a)
+            if card and card["sid"] not in seen_sids:
+                seen_sids.add(card["sid"])
+                cards.append(card)
         return cards
 
     def _candidate_from_card(self, c: dict[str, Any]) -> Candidate:
@@ -289,9 +406,7 @@ class SubHDProvider(Provider):
         wanted = set(ctx.languages)
 
         def lang_ok(language: str) -> bool:
-            if not wanted or language in wanted:
-                return True
-            return language == "zh-Bi" and ("zh-Hans" in wanted or "zh-Hant" in wanted)
+            return language_wanted(language, wanted)
 
         out: list[Candidate] = []
         seen_ids: set[str] = set()

@@ -4,11 +4,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ..episodes import season_episode
 from ..httpclient import NetworkError
 from ..matcher import Candidate
 from ..parser import MediaInfo, has_cjk
 from ..util import normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
 
 
 class AssrtProvider(Provider):
@@ -41,9 +42,8 @@ class AssrtProvider(Provider):
             langlist = lang_obj.get("langlist") if isinstance(lang_obj, dict) else {}
             desc = str(lang_obj.get("desc") or "") if isinstance(lang_obj, dict) else ""
             language = self._lang_of(desc, langlist if isinstance(langlist, dict) else {})
-            if wanted and language not in wanted:
-                if not (language == "zh-Bi" and ("zh-Hans" in wanted or "zh-Hant" in wanted)):
-                    continue
+            if not language_wanted(language, wanted):
+                continue
             native_name = str(sub.get("native_name") or "")
             videoname = str(sub.get("videoname") or "")
             subtype = str(sub.get("subtype") or "")
@@ -119,11 +119,37 @@ class AssrtProvider(Provider):
             if not found:
                 continue
             trial = self._build_candidates(found, wanted)
+            if media.is_tv and media.episode is not None:
+                # 下载时用于从合集/多文件列表里挑出对应集数
+                hint = {"season": media.season if media.season is not None else 1, "episode": media.episode}
+                for cand in trial:
+                    cand.ref.update(hint)
             if has_usable_candidate(media, trial, ctx.languages):
                 return trial
         if last_err is not None:
             raise last_err
         return []
+
+    @staticmethod
+    def _pick_direct_file(direct: list[dict[str, Any]], cand: Candidate) -> dict[str, Any] | None:
+        """从字幕包的文件直链中挑出目标集数（若无集数要求则优先匹配格式）。"""
+        ref = cand.ref or {}
+        hint_s, hint_e = ref.get("season"), ref.get("episode")
+        pool = direct
+        if hint_e is not None:
+            exact: list[dict[str, Any]] = []
+            for item in direct:
+                fs, fe = season_episode(str(item.get("f") or ""))
+                if fe == hint_e and (fs is None or hint_s is None or fs == hint_s):
+                    exact.append(item)
+            if not exact:
+                return None
+            pool = exact
+        if cand.fmt:
+            for item in pool:
+                if str(item["f"]).lower().endswith("." + cand.fmt):
+                    return item
+        return pool[0]
 
     @staticmethod
     def _lang_of(desc: str, langlist: dict[str, Any]) -> str:
@@ -174,15 +200,14 @@ class AssrtProvider(Provider):
             if url and re.search(r"\.(srt|ass|ssa|vtt|sup|sub|smi)$", fname, re.I):
                 direct.append({"url": url, "f": fname})
         if direct:
-            # 剧集：优先文件名带对应集数的
-            pick = direct[0]
-            if cand.season is not None and cand.episode is not None or (cand.ref or {}).get("season"):
-                pass
-            for item in direct:
-                if cand.fmt and item["f"].lower().endswith("." + cand.fmt):
-                    pick = item
-            chosen_url = pick["url"]
-            chosen_name = pick["f"]
+            # 剧集：优先文件名带对应集数的，避免从合集里拿错集
+            pick = self._pick_direct_file(direct, cand)
+            if pick is not None:
+                chosen_url = pick["url"]
+                chosen_name = pick["f"]
+            else:
+                # 直链里找不到目标集数时退回压缩包，由后续解包流程按集数筛选
+                chosen_url = str(detail.get("url") or "")
         else:
             chosen_url = str(detail.get("url") or "")
         if not chosen_url:

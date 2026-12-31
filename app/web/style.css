@@ -77,6 +77,9 @@ code, .mono { font-family: var(--mono); font-size: .92em; }
   color: #fff; font-size: 11px; display: inline-grid; place-items: center; font-weight: 600;
 }
 .sidebar-foot { padding: 14px 18px 18px; border-top: 1px solid rgba(148, 163, 184, .12); }
+.sidebar-foot .author-line { margin-top: 6px; }
+.sidebar-foot .author-line a { color: #cbd5e1; font-weight: 600; }
+.sidebar-foot .author-line a:hover { color: #fff; }
 .status-line { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: #cbd5e1; margin-bottom: 4px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; display: inline-block; }
 .dot.ok { background: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, .2); }
@@ -222,6 +225,13 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 
 .media-cell .mfile { font-size: 12px; color: var(--muted); word-break: break-all; font-family: var(--mono); }
 .media-cell .mtags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
 .actions { display: flex; flex-wrap: wrap; gap: 5px; }
+/* 任务表：复选框列与选中行 */
+.task-tbl .col-check { width: 38px; padding-left: 12px; padding-right: 4px; }
+.task-tbl th.col-check { text-align: left; }
+.task-tbl input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer; margin: 0; vertical-align: middle; }
+.task-tbl input[type="checkbox"]:disabled { cursor: not-allowed; opacity: .5; }
+table.tbl.task-tbl tbody tr.selected { background: #eff6ff; }
+table.tbl.task-tbl tbody tr.selected:hover { background: #e0edff; }
 .pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
 .pager .pages { display: flex; gap: 6px; align-items: center; }
 .empty { padding: 40px 20px; text-align: center; color: var(--muted); }
@@ -379,6 +389,8 @@ fieldset.block legend { padding: 0 6px; font-weight: 650; font-size: 13.5px; col
   table.tbl.responsive td::before { content: attr(data-label); display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; font-weight: 600; }
   table.tbl.responsive td.no-label::before { display: none; }
   table.tbl.responsive .media-cell { max-width: none; min-width: 0; }
+  .task-tbl td.col-check { padding: 4px 10px 0; }
+  .task-tbl .col-check { width: auto; }
 }
 @media (max-width: 460px) {
   .stats-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
