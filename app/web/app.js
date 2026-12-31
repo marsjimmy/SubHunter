@@ -271,7 +271,7 @@
     const st = state.stats;
     if (!st) return;
     const v = $("#versionText");
-    if (v) v.textContent = `v${st.version || "1.1.0"}`;
+    if (v) v.textContent = `v${st.version || "1.2.0"}`;
     const badge = $("#navPendingBadge");
     const pending = (st.counts && st.counts.pending) || 0;
     if (pending > 0) {
@@ -852,7 +852,7 @@
     } else if (r.status === "pending") {
       subCell = `<span class="muted small">排队中</span>`;
     } else if (r.status === "cancelled") {
-      subCell = `<span class="muted small">已取消搜索，可点击「重试」重新搜索</span>`;
+      subCell = `<span class="muted small">已取消搜索，可「重试」重新搜索或「删除」移除记录</span>`;
     } else if (r.error) {
       subCell = `<div class="err-text">${esc(r.error.slice(0, 150))}</div>`;
     } else {
@@ -865,6 +865,9 @@
     const cancelBtn = cancellable
       ? `<button class="btn btn-sm btn-danger" data-action="task-cancel" data-id="${r.id}" title="取消该任务；正在搜索的任务会立即停止且不会写入字幕">取消</button>`
       : `<button class="btn btn-sm" data-action="task-cancel" data-id="${r.id}" disabled title="仅排队中或搜索中的任务可以取消">取消</button>`;
+    const deleteBtn = r.status === "cancelled"
+      ? `<button class="btn btn-sm btn-danger" data-action="task-delete" data-id="${r.id}" title="删除这条已取消的记录；媒体和已下载的字幕文件都会保留">删除</button>`
+      : "";
     const selected = isTaskSelected(r.id);
     return `<tr data-id="${r.id}" class="${selected ? "selected" : ""}">
       <td class="col-check no-label">
@@ -888,6 +891,7 @@
           <button class="btn btn-sm btn-primary" data-action="task-retry" data-id="${r.id}">重试</button>
           ${cancelBtn}
           ${ignoreBtn}
+          ${deleteBtn}
         </div>
       </td>
     </tr>`;
