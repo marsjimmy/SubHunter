@@ -36,6 +36,8 @@
       status: "all", kind: "", query: "", sort: "updated_desc", page: 1, pageSize: 30,
       data: null, loading: false, reload: false, error: "",
       selected: new Set(), cancelling: false,
+      // 全选所有：{ key, status, kind, query, total, active, excluded }；excluded 为在「全选所有」下取消勾选的 id
+      selectAll: null, statusById: {},
     },
     providers: { items: null, loading: false, tests: {} },
     settingsMeta: null,
@@ -525,24 +527,106 @@
     return p.toString();
   }
 
-  function taskRowIds() {
-    return ((state.tasks.data && state.tasks.data.items) || []).map((r) => String(r.id));
+  function taskItems() {
+    return (state.tasks.data && state.tasks.data.items) || [];
   }
 
-  // 只保留当前页仍存在的勾选项，切换页签、翻页或任务状态变化后不会残留隐藏选择。
-  function pruneTaskSelection() {
-    const ids = new Set(taskRowIds());
-    for (const id of Array.from(state.tasks.selected)) {
-      if (!ids.has(String(id))) state.tasks.selected.delete(id);
+  // 与后端 /api/tasks 的筛选参数一致（不含排序与分页）：筛选条件变化时清空选择。
+  function tasksFilterKey() {
+    const t = state.tasks;
+    return JSON.stringify([t.status || "all", t.kind || "", (t.query || "").trim()]);
+  }
+
+  function isActiveTaskStatus(status) {
+    return status === "pending" || status === "searching";
+  }
+
+  function isTaskSelected(id) {
+    const mode = state.tasks.selectAll;
+    const key = String(id);
+    if (mode) return !mode.excluded.has(key);
+    return state.tasks.selected.has(key);
+  }
+
+  function selectedTaskCount() {
+    const mode = state.tasks.selectAll;
+    if (mode) return Math.max(0, (mode.total || 0) - mode.excluded.size);
+    return state.tasks.selected.size;
+  }
+
+  // 已选任务中正在排队或搜索的数量；未知状态不计入（后端取消时会跳过不可取消的任务）。
+  function selectedActiveCount() {
+    const isActive = (id) => isActiveTaskStatus(state.tasks.statusById[String(id)]);
+    const mode = state.tasks.selectAll;
+    if (mode) {
+      let excludedActive = 0;
+      mode.excluded.forEach((id) => { if (isActive(id)) excludedActive += 1; });
+      return Math.max(0, (mode.active || 0) - excludedActive);
     }
+    let active = 0;
+    state.tasks.selected.forEach((id) => { if (isActive(id)) active += 1; });
+    return active;
+  }
+
+  function clearTaskSelection() {
+    state.tasks.selected.clear();
+    state.tasks.selectAll = null;
+  }
+
+  function taskPageAllSelected() {
+    const items = taskItems();
+    return items.length > 0 && items.every((r) => isTaskSelected(r.id));
+  }
+
+  function setTaskPageSelected(select) {
+    const mode = state.tasks.selectAll;
+    taskItems().forEach((r) => {
+      const id = String(r.id);
+      if (mode) {
+        if (select) mode.excluded.delete(id);
+        else mode.excluded.add(id);
+      } else if (select) {
+        state.tasks.selected.add(id);
+      } else {
+        state.tasks.selected.delete(id);
+      }
+    });
+    syncTaskSelection();
+  }
+
+  // 「全选所有」切换：未全选时按当前筛选选中全部任务（跨页）；已全选且无排除项时取消选择。
+  function toggleTaskSelectAll() {
+    const mode = state.tasks.selectAll;
+    if (mode && mode.excluded.size === 0) {
+      clearTaskSelection();
+      syncTaskSelection();
+      return;
+    }
+    const data = state.tasks.data || {};
+    const total = data.total || 0;
+    if (!total) {
+      toast("当前筛选条件下没有任务可选", "info");
+      return;
+    }
+    state.tasks.selected.clear();
+    state.tasks.selectAll = {
+      key: tasksFilterKey(),
+      status: state.tasks.status || "all",
+      kind: state.tasks.kind || "",
+      query: (state.tasks.query || "").trim(),
+      total,
+      active: (data.filter_counts && data.filter_counts.active) || 0,
+      excluded: new Set(),
+    };
+    syncTaskSelection();
   }
 
   function syncTaskSelection() {
-    const items = (state.tasks.data && state.tasks.data.items) || [];
+    const items = taskItems();
     const total = items.length;
     let checked = 0;
     $$("#tasksTable .task-check").forEach((box) => {
-      const on = state.tasks.selected.has(String(box.dataset.id));
+      const on = isTaskSelected(box.dataset.id);
       box.checked = on;
       if (on) checked += 1;
       const tr = box.closest("tr");
@@ -554,30 +638,31 @@
       all.indeterminate = checked > 0 && checked < total;
       all.disabled = total === 0;
     }
+    const count = selectedTaskCount();
+    const busy = !!state.tasks.cancelling;
+    const btnPage = $("#taskSelectPageBtn");
+    if (btnPage) {
+      btnPage.textContent = total > 0 && checked === total ? "取消当页" : "全选当页";
+      btnPage.disabled = total === 0 || busy;
+    }
     const btnAll = $("#taskSelectAllBtn");
     if (btnAll) {
-      btnAll.textContent = total > 0 && checked === total ? "取消全选" : "全选";
-      btnAll.disabled = total === 0;
+      const pureAll = !!state.tasks.selectAll && state.tasks.selectAll.excluded.size === 0;
+      btnAll.textContent = pureAll ? "取消全选" : "全选所有";
+      btnAll.disabled = busy || ((state.tasks.data && state.tasks.data.total) || 0) === 0;
+    }
+    const btnClear = $("#taskClearSelBtn");
+    if (btnClear) btnClear.disabled = count === 0 || busy;
+    const info = $("#taskSelInfo");
+    if (info) {
+      info.hidden = count === 0;
+      info.textContent = count === 0 ? "" : (state.tasks.selectAll ? `已全选全部 ${count} 项` : `已选 ${count} 项`);
     }
     const btnCancel = $("#taskCancelBtn");
     if (btnCancel) {
-      btnCancel.disabled = checked === 0 || state.tasks.cancelling;
-      btnCancel.textContent = checked ? `批量取消（${checked}）` : "批量取消";
+      btnCancel.disabled = count === 0 || busy;
+      btnCancel.textContent = count ? `批量取消（${count}）` : "批量取消";
     }
-  }
-
-  function setAllTasksSelected(select) {
-    const ids = taskRowIds();
-    ids.forEach((id) => {
-      if (select) state.tasks.selected.add(id);
-      else state.tasks.selected.delete(id);
-    });
-    syncTaskSelection();
-  }
-
-  function allTasksSelected() {
-    const ids = taskRowIds();
-    return ids.length > 0 && ids.every((id) => state.tasks.selected.has(id));
   }
 
   function renderTasksShell(root, keepData) {
@@ -610,8 +695,11 @@
           <button class="btn" data-action="tasks-refresh">刷新</button>
           <button class="btn" data-action="tasks-retry-failed" title="重试全部失败任务">重试失败${(counts.failed || 0) ? `（${counts.failed}）` : ""}</button>
           <button class="btn" data-action="tasks-retry-not-found" title="重新搜索所有未找到字幕的任务">重试未找到${(counts.not_found || 0) ? `（${counts.not_found}）` : ""}</button>
-          <button class="btn" id="taskSelectAllBtn" data-action="tasks-select-all" title="全选 / 取消全选当前页任务">全选</button>
+          <button class="btn" id="taskSelectPageBtn" data-action="tasks-select-page" title="全选 / 取消全选当前页任务">全选当页</button>
+          <button class="btn" id="taskSelectAllBtn" data-action="tasks-select-all" title="全选当前筛选条件下的全部任务（跨页）">全选所有</button>
+          <button class="btn btn-ghost" id="taskClearSelBtn" data-action="tasks-clear-selection" title="清空已选任务" disabled>清空选择</button>
           <button class="btn btn-danger" id="taskCancelBtn" data-action="tasks-cancel-selected" title="取消勾选的排队中或搜索中任务" disabled>批量取消</button>
+          <span class="muted small" id="taskSelInfo" hidden></span>
         </div>
         <div id="tasksTable"><div class="loading">正在加载任务…</div></div>
         <div id="tasksPager"></div>
@@ -639,7 +727,18 @@
       if (query !== tasksQueryString()) return;
       state.tasks.data = data;
       state.tasks.error = "";
-      pruneTaskSelection();
+      // 记录已知任务状态，供确认框统计「正在排队或搜索」数量。
+      const items = data.items || [];
+      items.forEach((r) => { state.tasks.statusById[String(r.id)] = r.status; });
+      // 全选所有模式沿用当前筛选快照并同步最新总数/待取消数；筛选不一致时直接清空。
+      if (state.tasks.selectAll) {
+        if (state.tasks.selectAll.key !== tasksFilterKey()) {
+          clearTaskSelection();
+        } else {
+          state.tasks.selectAll.total = data.total || 0;
+          state.tasks.selectAll.active = (data.filter_counts && data.filter_counts.active) || 0;
+        }
+      }
       if (state.view === "tasks") {
         fillTasksTable();
         // 更新标签计数
@@ -701,9 +800,34 @@
         <div class="pages">
           <button class="btn btn-sm" data-action="tasks-page" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>
           <button class="btn btn-sm" data-action="tasks-page" data-page="${page + 1}" ${page >= pages ? "disabled" : ""}>下一页</button>
+          <span class="page-jump">
+            跳至
+            <input type="number" id="taskPageInput" class="page-input" min="1" max="${pages}" placeholder="页码" inputmode="numeric" aria-label="跳转到页码" ${pages <= 1 ? "disabled" : ""}>
+            / ${pages} 页
+          </span>
+          <button class="btn btn-sm" data-action="tasks-jump" ${pages <= 1 ? "disabled" : ""}>跳转</button>
         </div>
       </div>`;
     }
+  }
+
+  function jumpToTaskPage() {
+    const input = $("#taskPageInput");
+    if (!input || input.disabled) return;
+    const data = state.tasks.data || {};
+    const total = data.total || 0;
+    const size = data.page_size || state.tasks.pageSize || 30;
+    const pages = Math.max(1, Math.ceil(total / size));
+    const raw = String(input.value == null ? "" : input.value).trim();
+    if (!raw) { toast("请输入要跳转的页码", "info"); input.focus(); return; }
+    if (!/^\d+$/.test(raw)) { toast("请输入有效的页码", "info"); input.focus(); return; }
+    const target = Math.min(pages, Math.max(1, parseInt(raw, 10)));
+    const page = data.page || 1;
+    if (target !== parseInt(raw, 10)) toast(`页码超出范围，已定位到第 ${target} 页`, "info");
+    input.value = "";
+    if (target === page) return;
+    state.tasks.page = target;
+    loadTasks();
   }
 
   function taskRowHtml(r) {
@@ -741,7 +865,7 @@
     const cancelBtn = cancellable
       ? `<button class="btn btn-sm btn-danger" data-action="task-cancel" data-id="${r.id}" title="取消该任务；正在搜索的任务会立即停止且不会写入字幕">取消</button>`
       : `<button class="btn btn-sm" data-action="task-cancel" data-id="${r.id}" disabled title="仅排队中或搜索中的任务可以取消">取消</button>`;
-    const selected = state.tasks.selected.has(String(r.id));
+    const selected = isTaskSelected(r.id);
     return `<tr data-id="${r.id}" class="${selected ? "selected" : ""}">
       <td class="col-check no-label">
         <input type="checkbox" class="task-check" data-id="${r.id}" ${selected ? "checked" : ""} aria-label="选择任务 ${esc(r.title || r.filename)}">
@@ -843,6 +967,7 @@
     }
     try {
       await api("POST", `/api/tasks/${id}/retry`, { full: !!full });
+      state.tasks.statusById[String(id)] = "pending";
       toast(full ? "已安排全量重搜" : "已加入重试队列", "ok");
       closeModal();
       await refreshStats();
@@ -879,8 +1004,13 @@
   async function cancelTask(id) {
     try {
       const data = await api("POST", `/api/tasks/${id}/cancel`);
-      if (data.cancelled) toast("已取消任务，正在进行的搜索不会写入字幕", "ok");
-      else toast(data.message || "任务当前不在搜索队列中，无法取消", "info");
+      if (data.cancelled) {
+        state.tasks.statusById[String(id)] = "cancelled";
+        state.tasks.selected.delete(String(id));
+        toast("已取消任务，正在进行的搜索不会写入字幕", "ok");
+      } else {
+        toast(data.message || "任务当前不在搜索队列中，无法取消", "info");
+      }
       await refreshStats();
       if (state.view === "tasks") loadTasks(true);
     } catch (err) { toast(err.message, "err"); }
@@ -888,21 +1018,35 @@
 
   async function cancelSelectedTasks() {
     if (state.tasks.cancelling) return;
-    const ids = Array.from(state.tasks.selected);
-    if (!ids.length) { toast("请先勾选要取消的任务", "info"); return; }
-    const items = (state.tasks.data && state.tasks.data.items) || [];
-    const active = items.filter((r) => state.tasks.selected.has(String(r.id)) && (r.status === "pending" || r.status === "searching"));
+    const count = selectedTaskCount();
+    if (!count) { toast("请先勾选要取消的任务", "info"); return; }
+    const active = selectedActiveCount();
     const ok = await confirmDialog(
       "批量取消任务",
-      `取消选中的 <b>${ids.length}</b> 个任务？<br>其中 <b>${active.length}</b> 个正在排队或搜索，将立即停止且不会写入字幕；已下载的字幕不受影响。`,
+      `取消选中的 <b>${count}</b> 个任务？<br>其中 <b>${active}</b> 个正在排队或搜索，将立即停止且不会写入字幕；已下载的字幕不受影响。`,
       "取消任务", true
     );
     if (!ok) return;
+    const mode = state.tasks.selectAll;
+    let payload;
+    if (mode) {
+      payload = {
+        all: true,
+        status: mode.status,
+        kind: mode.kind,
+        query: mode.query,
+        exclude: Array.from(mode.excluded).map(Number).filter((n) => Number.isFinite(n) && n > 0),
+      };
+    } else {
+      payload = {
+        ids: Array.from(state.tasks.selected).map(Number).filter((n) => Number.isFinite(n) && n > 0),
+      };
+    }
     state.tasks.cancelling = true;
     syncTaskSelection();
     try {
-      const data = await api("POST", "/api/tasks/cancel", { ids: ids.map(Number) });
-      (data.ids || []).forEach((id) => state.tasks.selected.delete(String(id)));
+      const data = await api("POST", "/api/tasks/cancel", payload);
+      clearTaskSelection();
       const skipped = data.skipped ? `，跳过 ${data.skipped} 个非搜索中任务` : "";
       if (data.cancelled) toast(`已取消 ${data.cancelled} 个任务${skipped}`, "ok");
       else toast(`没有可取消的任务${skipped}`, "info");
@@ -919,6 +1063,8 @@
   async function ignoreTask(id, ignore) {
     try {
       await api("POST", `/api/tasks/${id}/${ignore ? "ignore" : "unignore"}`);
+      state.tasks.statusById[String(id)] = ignore ? "ignored" : "pending";
+      if (ignore) state.tasks.selected.delete(String(id));
       toast(ignore ? "已忽略该媒体" : "已恢复该任务", "ok");
       await refreshStats();
       if (state.view === "tasks") loadTasks(true);
@@ -930,6 +1076,9 @@
     if (!ok) return;
     try {
       await api("DELETE", `/api/tasks/${id}`);
+      state.tasks.selected.delete(String(id));
+      if (state.tasks.selectAll) state.tasks.selectAll.excluded.delete(String(id));
+      delete state.tasks.statusById[String(id)];
       toast("记录已删除", "ok");
       closeModal();
       await refreshStats();
@@ -1892,6 +2041,7 @@
         case "confirm-no": resolveConfirm(false); break;
         // 任务
         case "tasks-tab":
+          if (state.tasks.status !== (el.dataset.status || "all")) clearTaskSelection();
           state.tasks.status = el.dataset.status || "all";
           state.tasks.page = 1;
           $$("#taskTabs .tab").forEach((t) => t.classList.toggle("active", t.dataset.status === state.tasks.status));
@@ -1902,11 +2052,14 @@
           state.tasks.page = Math.max(1, Number(el.dataset.page) || 1);
           loadTasks();
           break;
+        case "tasks-jump": jumpToTaskPage(); break;
         case "tasks-refresh": loadTasks(); break;
         case "tasks-retry-failed": retryGroup("failed"); break;
         case "tasks-retry-failed-modal": retryGroup("failed", true); break;
         case "tasks-retry-not-found": retryGroup("not_found"); break;
-        case "tasks-select-all": setAllTasksSelected(!allTasksSelected()); break;
+        case "tasks-select-page": setTaskPageSelected(!taskPageAllSelected()); break;
+        case "tasks-select-all": toggleTaskSelectAll(); break;
+        case "tasks-clear-selection": clearTaskSelection(); syncTaskSelection(); break;
         case "tasks-cancel-selected": cancelSelectedTasks(); break;
         case "task-detail": openTaskDetail(id); break;
         case "task-retry": retryTask(id, false); break;
@@ -2020,6 +2173,10 @@
       }
       if (t.id === "taskQuery") {
         clearTimeout(state.timers.taskQuery);
+        if (state.tasks.query !== t.value) {
+          clearTaskSelection();
+          if (state.view === "tasks") syncTaskSelection();
+        }
         state.tasks.query = t.value;
         state.timers.taskQuery = setTimeout(() => {
           state.tasks.page = 1;
@@ -2039,13 +2196,26 @@
     document.addEventListener("change", (e) => {
       const t = e.target;
       if (!t) return;
-      if (t.id === "taskKind") { state.tasks.kind = t.value; state.tasks.page = 1; loadTasks(); return; }
+      if (t.id === "taskKind") {
+        if (state.tasks.kind !== t.value) clearTaskSelection();
+        state.tasks.kind = t.value;
+        state.tasks.page = 1;
+        loadTasks();
+        return;
+      }
       if (t.id === "taskSort") { state.tasks.sort = t.value; state.tasks.page = 1; loadTasks(); return; }
-      if (t.id === "taskAllCheck") { setAllTasksSelected(!!t.checked); return; }
+      if (t.id === "taskAllCheck") { setTaskPageSelected(!!t.checked); return; }
       if (t.classList && t.classList.contains("task-check")) {
         const tid = String(t.dataset.id);
-        if (t.checked) state.tasks.selected.add(tid);
-        else state.tasks.selected.delete(tid);
+        const mode = state.tasks.selectAll;
+        if (mode) {
+          if (t.checked) mode.excluded.delete(tid);
+          else mode.excluded.add(tid);
+        } else if (t.checked) {
+          state.tasks.selected.add(tid);
+        } else {
+          state.tasks.selected.delete(tid);
+        }
         syncTaskSelection();
         return;
       }
@@ -2074,6 +2244,11 @@
       if (e.key === "Enter" && e.target && e.target.id === "newDirInput") {
         e.preventDefault();
         addMediaDir(e.target.value);
+      }
+      if (e.key === "Enter" && e.target && e.target.id === "taskPageInput") {
+        e.preventDefault();
+        jumpToTaskPage();
+        return;
       }
       if (e.key === "Escape" && !$("#modalRoot").hidden) {
         if (state.modalConfirmResolve) resolveConfirm(false);

@@ -233,7 +233,12 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 
 table.tbl.task-tbl tbody tr.selected { background: #eff6ff; }
 table.tbl.task-tbl tbody tr.selected:hover { background: #e0edff; }
 .pager { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
-.pager .pages { display: flex; gap: 6px; align-items: center; }
+.pager .pages { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.pager .page-jump { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.pager .page-input { width: 64px; padding: 4px 6px; text-align: center; font-size: 12.5px; border-radius: 7px; }
+.pager .page-input::-webkit-outer-spin-button,
+.pager .page-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.pager .page-input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .empty { padding: 40px 20px; text-align: center; color: var(--muted); }
 .empty .big { font-size: 30px; margin-bottom: 8px; opacity: .65; }
 .err-text { color: #b45309; font-size: 12px; word-break: break-word; }

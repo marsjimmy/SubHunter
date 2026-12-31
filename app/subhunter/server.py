@@ -228,6 +228,7 @@ class Handler(BaseHTTPRequestHandler):
             page = max(1, self._int_qs(qs, "page", 1))
             page_size = max(1, min(200, self._int_qs(qs, "page_size", 50)))
             result = eng.list_tasks(status=status, query=query, kind=kind, page=page, page_size=page_size, sort=sort)
+            result["filter_counts"] = eng.db.media_filter_counts(status=status, query=query, kind=kind)
             counts = eng.db.status_counts()
             result["counts"] = {
                 "all": counts.get("all", 0),
@@ -250,6 +251,22 @@ class Handler(BaseHTTPRequestHandler):
             self._ok(eng.retry_not_found_tasks())
             return
         if path == "/api/tasks/cancel" and method == "POST":
+            if body.get("all") is True:
+                exclude = body.get("exclude")
+                if exclude is None:
+                    exclude = []
+                if not isinstance(exclude, list):
+                    raise ValueError("排除的任务列表无效")
+                status = body.get("status")
+                kind = body.get("kind")
+                query = body.get("query")
+                self._ok(eng.cancel_tasks_by_filter(
+                    status=status if isinstance(status, str) and status else "all",
+                    kind=kind if isinstance(kind, str) else "",
+                    query=query if isinstance(query, str) else "",
+                    exclude=exclude,
+                ))
+                return
             ids = body.get("ids")
             if not isinstance(ids, list):
                 raise ValueError("请选择要取消的任务")

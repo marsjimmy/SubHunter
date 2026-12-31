@@ -338,6 +338,72 @@ class CancelTaskTests(CancelTaskMixin, th.EngineTestBase):
         self.assertEqual(calls["n"], 2)
 
 
+class CancelAllByFilterTests(CancelTaskMixin, th.EngineTestBase):
+    """「全选所有」相关：筛选计数与按筛选条件批量取消。"""
+
+    def make_engine(self, **settings):
+        eng = super().make_engine(**settings)
+        self.inject_media_dirs()
+        return eng
+
+    def add_task(self, eng, name, status, kind="video", title="", error="", seq=1):
+        path = os.path.join(self.lib, "seed", name).replace("\\", "/")
+        return eng.db.insert_media({
+            "path": path,
+            "directory": os.path.dirname(path).replace("\\", "/"),
+            "filename": name,
+            "kind": kind,
+            "title": title or name.split(".")[0],
+            "status": status,
+            "error": error,
+            "discovered_at": float(seq),
+            "updated_at": float(seq),
+        })
+
+    def test_filter_counts_and_cancel_all_by_filter(self):
+        eng = self.make_engine()
+        p1 = self.add_task(eng, "Dune.2021.1080p.WEB-DL.mkv", "pending", title="Dune", seq=1)
+        p2 = self.add_task(eng, "Dune.Part.Two.2024.1080p.mkv", "searching", title="Dune Part Two", seq=2)
+        p3 = self.add_task(eng, "Arrival.2016.1080p.WEB-DL.mkv", "pending", title="Arrival", seq=3)
+        p4 = self.add_task(eng, "Zodiac.2007.1080p.WEB-DL.mkv", "searching", kind="strm", title="Zodiac", seq=4)
+        done = self.add_task(eng, "Dune.1984.1080p.mkv", "downloaded", title="Dune", seq=5)
+        failed = self.add_task(eng, "Dune.Failed.1984.mkv", "failed", title="Dune", error="未找到", seq=6)
+        self.add_task(eng, "Other.Cancelled.mkv", "cancelled", seq=7)
+
+        # 筛选计数与 /api/tasks 列表口径一致（status=pending 含排队中与搜索中）
+        self.assertEqual(eng.db.media_filter_counts(), {"total": 7, "active": 4})
+        self.assertEqual(eng.db.media_filter_counts(status="pending"), {"total": 4, "active": 4})
+        self.assertEqual(eng.db.media_filter_counts(query="Dune"), {"total": 4, "active": 2})
+        self.assertEqual(eng.db.media_filter_counts(query="  Dune  "), {"total": 4, "active": 2})
+        self.assertEqual(eng.db.media_filter_counts(kind="strm"), {"total": 1, "active": 1})
+        self.assertEqual(eng.db.media_filter_counts(status="downloaded"), {"total": 1, "active": 0})
+        self.assertEqual(eng.db.cancellable_media_ids(query="Dune"), [p1, p2])
+
+        # 按筛选条件取消：只取消匹配且处于排队中/搜索中的任务，其他状态保持不变
+        res = eng.cancel_tasks_by_filter(query="Dune")
+        self.assertEqual((res["cancelled"], res["skipped"], res["total"]), (2, 0, 2))
+        self.assertEqual(set(res["ids"]), {p1, p2})
+        self.assertEqual(eng.db.get_media(p1)["status"], "cancelled")
+        self.assertEqual(eng.db.get_media(p2)["status"], "cancelled")
+        self.assertEqual(eng.db.get_media(done)["status"], "downloaded")
+        self.assertEqual(eng.db.get_media(failed)["status"], "failed")
+
+        # 全选所有并排除部分任务：非法排除项被忽略
+        res = eng.cancel_tasks_by_filter(status="all", exclude=[p3, "bad", None, 0, -5])
+        self.assertEqual((res["cancelled"], res["skipped"], res["total"]), (1, 0, 1))
+        self.assertEqual(res["ids"], [p4])
+        self.assertEqual(eng.db.get_media(p3)["status"], "pending")
+
+        # 筛选结果没有可取消任务时返回空结果，不报错
+        res = eng.cancel_tasks_by_filter(status="downloaded")
+        self.assertEqual((res["cancelled"], res["skipped"], res["total"], res["ids"]), (0, 0, 0, []))
+
+        res = eng.cancel_tasks_by_filter(status="pending")
+        self.assertEqual((res["cancelled"], res["skipped"], res["total"]), (1, 0, 1))
+        self.assertEqual(res["ids"], [p3])
+        self.assertEqual(eng.db.get_media(p3)["status"], "cancelled")
+
+
 class CancelTaskApiTests(CancelTaskMixin, th.EngineTestBase):
     def setUp(self):
         super().setUp()
@@ -483,6 +549,72 @@ class CancelTaskApiTests(CancelTaskMixin, th.EngineTestBase):
         self.assertEqual(code, 200)
         th.wait_until(lambda: eng.db.get_media(searching_id)["status"] == "downloaded", timeout=20)
         self.assertEqual(len(self.subtitle_files()), 1)
+
+    def test_tasks_filter_counts_and_cancel_all_api(self):
+        """任务列表返回筛选计数；按筛选条件全选取消（可排除任务）经 HTTP 接口生效。"""
+        self.start_server()
+        eng = self.engines[-1]
+
+        def add(name, status, kind="video", title="", error="", seq=1):
+            path = os.path.join(self.lib, "api", name).replace("\\", "/")
+            return eng.db.insert_media({
+                "path": path, "directory": os.path.dirname(path).replace("\\", "/"),
+                "filename": name, "kind": kind, "title": title or name.split(".")[0],
+                "status": status, "error": error, "discovered_at": float(seq), "updated_at": float(seq),
+            })
+
+        pending_ids = [add(f"Show.S01E{i:02d}.1080p.mkv", "pending", title="Show", seq=i) for i in range(1, 6)]
+        searching = add("Movie.2021.1080p.mkv", "searching", title="Movie", seq=6)
+        done = add("Movie.Done.2021.mkv", "downloaded", title="Movie", seq=7)
+        failed = add("Movie.Failed.mkv", "failed", title="Movie", error="未找到", seq=8)
+
+        code, data = self.call("GET", "/api/tasks?status=all&page=1&page_size=2")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["total"], 8)
+        self.assertEqual(len(data["items"]), 2)
+        self.assertEqual(data["filter_counts"], {"total": 8, "active": 6})
+
+        code, data = self.call("GET", "/api/tasks?status=pending&page=2&page_size=2")
+        self.assertEqual(code, 200)
+        self.assertEqual(data["total"], 6)
+        self.assertEqual(data["filter_counts"], {"total": 6, "active": 6})
+
+        code, data = self.call("GET", "/api/tasks?status=all&query=Movie")
+        self.assertEqual(data["filter_counts"], {"total": 3, "active": 1})
+
+        # 全选所有：取消 Show 的 5 个排队任务，排除第一个
+        code, data = self.call("POST", "/api/tasks/cancel", {
+            "all": True, "status": "all", "kind": "", "query": "Show", "exclude": [pending_ids[0]],
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual((data["cancelled"], data["skipped"], data["total"]), (4, 0, 4))
+        self.assertEqual(set(data["ids"]), set(pending_ids[1:]))
+        self.assertEqual(eng.db.get_media(pending_ids[0])["status"], "pending")
+        # 其他筛选条件下的任务不受影响
+        self.assertEqual(eng.db.get_media(searching)["status"], "searching")
+        self.assertEqual(eng.db.get_media(done)["status"], "downloaded")
+
+        # 待处理页签下全选所有：取消剩余排队中/搜索中的任务
+        code, data = self.call("POST", "/api/tasks/cancel", {"all": True, "status": "pending", "kind": "", "query": ""})
+        self.assertEqual(code, 200)
+        self.assertEqual((data["cancelled"], data["skipped"], data["total"]), (2, 0, 2))
+        self.assertEqual(set(data["ids"]), {pending_ids[0], searching})
+        self.assertEqual(eng.db.get_media(done)["status"], "downloaded")
+        self.assertEqual(eng.db.get_media(failed)["status"], "failed")
+
+        # 再按筛选取消时没有可取消任务
+        code, data = self.call("POST", "/api/tasks/cancel", {"all": True, "status": "all", "query": "Show"})
+        self.assertEqual((code, data["cancelled"], data["total"]), (200, 0, 0))
+
+        # 参数校验：exclude 必须是数组；非法排除项被忽略
+        code, data = self.call("POST", "/api/tasks/cancel", {"all": True, "exclude": "1,2"})
+        self.assertEqual(code, 400)
+        code, data = self.call("POST", "/api/tasks/cancel", {
+            "all": True, "status": "all", "kind": "video", "query": "",
+            "exclude": ["bad", 0, -1, pending_ids[0]],
+        })
+        self.assertEqual(code, 200)
+        self.assertEqual(data["cancelled"], 0)
 
 
 if __name__ == "__main__":

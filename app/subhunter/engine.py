@@ -1482,8 +1482,7 @@ class Engine:
             self._log("info", "task", f"已取消任务：{name}")
         return res
 
-    def cancel_tasks(self, media_ids: list[Any]) -> dict[str, Any]:
-        """批量取消任务，返回实际取消数量、跳过数量与成功的任务 ID。"""
+    def _normalize_cancel_ids(self, media_ids: list[Any]) -> list[int]:
         ids: list[int] = []
         seen: set[int] = set()
         for raw in media_ids or []:
@@ -1494,25 +1493,28 @@ class Engine:
             if mid > 0 and mid not in seen:
                 seen.add(mid)
                 ids.append(mid)
-        if not ids:
-            raise ValueError("请选择要取消的任务")
-        if len(ids) > 500:
-            raise ValueError("一次最多取消 500 个任务")
+        return ids
+
+    def _cancel_task_ids(self, ids: list[int]) -> dict[str, Any]:
+        """在 _register_lock 内逐个取消给定任务；分批持锁，避免大批量取消长时间阻塞 worker。"""
         cancelled_ids: list[int] = []
         skipped = 0
         names: list[str] = []
-        with self._register_lock:
-            for mid in ids:
-                try:
-                    res = self._cancel_locked(mid)
-                except ValueError:
-                    skipped += 1
-                    continue
-                if res.get("cancelled"):
-                    cancelled_ids.append(mid)
-                    names.append(res.get("filename", ""))
-                else:
-                    skipped += 1
+        batch = 500
+        for start in range(0, len(ids), batch):
+            chunk = ids[start:start + batch]
+            with self._register_lock:
+                for mid in chunk:
+                    try:
+                        res = self._cancel_locked(mid)
+                    except ValueError:
+                        skipped += 1
+                        continue
+                    if res.get("cancelled"):
+                        cancelled_ids.append(mid)
+                        names.append(res.get("filename", ""))
+                    else:
+                        skipped += 1
         if cancelled_ids:
             self._log(
                 "info", "task",
@@ -1521,6 +1523,33 @@ class Engine:
             )
         return {"ok": True, "cancelled": len(cancelled_ids), "skipped": skipped,
                 "total": len(ids), "ids": cancelled_ids}
+
+    def cancel_tasks(self, media_ids: list[Any]) -> dict[str, Any]:
+        """批量取消任务，返回实际取消数量、跳过数量与成功的任务 ID。"""
+        ids = self._normalize_cancel_ids(media_ids)
+        if not ids:
+            raise ValueError("请选择要取消的任务")
+        if len(ids) > 500:
+            raise ValueError("一次最多取消 500 个任务")
+        return self._cancel_task_ids(ids)
+
+    def cancel_tasks_by_filter(
+        self, *, status: str = "all", kind: str = "", query: str = "", exclude: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """取消当前筛选条件下全部排队中/搜索中的任务（「全选所有」跨页批量取消）。"""
+        excluded: set[int] = set()
+        for raw in exclude or []:
+            try:
+                mid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0:
+                excluded.add(mid)
+        ids = [
+            mid for mid in self.db.cancellable_media_ids(status=status, query=query, kind=kind)
+            if mid not in excluded
+        ]
+        return self._cancel_task_ids(ids)
 
     def ignore_task(self, media_id: int) -> dict[str, Any]:
         rec = self.db.get_media(int(media_id))

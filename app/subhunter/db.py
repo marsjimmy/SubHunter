@@ -220,16 +220,9 @@ class Database:
         sets = ",".join(f"{k} = ?" for k in clean)
         self.execute(f"UPDATE media SET {sets} WHERE path = ?", list(clean.values()) + [path])
 
-    def list_media(
-        self,
-        *,
-        status: str = "",
-        query: str = "",
-        kind: str = "",
-        page: int = 1,
-        page_size: int = 50,
-        sort: str = "updated_desc",
-    ) -> tuple[list[dict[str, Any]], int]:
+    @staticmethod
+    def _media_filter_sql(status: str = "", query: str = "", kind: str = "") -> tuple[str, list[Any]]:
+        """构造媒体任务筛选条件的 WHERE 子句与参数，供列表、计数与按条件取消共用。"""
         where: list[str] = []
         params: list[Any] = []
         if status and status != "all":
@@ -243,11 +236,24 @@ class Database:
         if kind in ("video", "strm"):
             where.append("kind = ?")
             params.append(kind)
-        if query:
+        if query and query.strip():
             like = f"%{query.strip()}%"
             where.append("(filename LIKE ? OR title LIKE ? OR alt_title LIKE ? OR subtitle_release LIKE ? OR error LIKE ?)")
             params.extend([like, like, like, like, like])
         where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+        return where_sql, params
+
+    def list_media(
+        self,
+        *,
+        status: str = "",
+        query: str = "",
+        kind: str = "",
+        page: int = 1,
+        page_size: int = 50,
+        sort: str = "updated_desc",
+    ) -> tuple[list[dict[str, Any]], int]:
+        where_sql, params = self._media_filter_sql(status=status, query=query, kind=kind)
         order_map = {
             "updated_desc": "updated_at DESC, id DESC",
             "updated_asc": "updated_at ASC, id ASC",
@@ -264,6 +270,30 @@ class Database:
             params + [page_size, offset],
         )
         return [self._media_row_to_dict(r) for r in rows], total
+
+    def media_filter_counts(self, *, status: str = "", query: str = "", kind: str = "") -> dict[str, int]:
+        """当前筛选条件下的任务总数与其中处于排队中/搜索中的数量（供「全选所有」展示与确认）。"""
+        where_sql, params = self._media_filter_sql(status=status, query=query, kind=kind)
+        row = self.query_one(
+            "SELECT COUNT(*) AS total, "
+            "COALESCE(SUM(CASE WHEN status IN ('pending','searching') THEN 1 ELSE 0 END), 0) AS active "
+            f"FROM media{where_sql}",
+            params,
+        )
+        return {
+            "total": int(row["total"] or 0) if row else 0,
+            "active": int(row["active"] or 0) if row else 0,
+        }
+
+    def cancellable_media_ids(self, *, status: str = "", query: str = "", kind: str = "") -> list[int]:
+        """当前筛选条件下所有排队中/搜索中的任务 ID（按更新时间升序），供按条件批量取消使用。"""
+        where_sql, params = self._media_filter_sql(status=status, query=query, kind=kind)
+        cond = "status IN ('pending','searching')"
+        full_where = f"{where_sql} AND {cond}" if where_sql else f" WHERE {cond}"
+        rows = self.query(
+            f"SELECT id FROM media{full_where} ORDER BY updated_at ASC, id ASC", params
+        )
+        return [int(r["id"]) for r in rows]
 
     def status_counts(self) -> dict[str, int]:
         rows = self.query("SELECT status, COUNT(*) AS c FROM media GROUP BY status")
