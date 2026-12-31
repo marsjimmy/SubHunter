@@ -17,7 +17,7 @@
 
 APP_DIR="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)}"
 APP_NAME="${TRIM_APPNAME:-SubHunter}"
-APP_VER="${TRIM_APPVER:-1.2.0}"
+APP_VER="${TRIM_APPVER:-1.2.1}"
 RUN_USER="${TRIM_RUN_USERNAME:-${TRIM_USERNAME:-subhunter}}"
 PKGVAR="${TRIM_PKGVAR:-${APP_DIR}/var}"
 PKGHOME="${TRIM_PKGHOME:-${PKGVAR}/home}"

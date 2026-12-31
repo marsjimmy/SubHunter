@@ -271,7 +271,7 @@
     const st = state.stats;
     if (!st) return;
     const v = $("#versionText");
-    if (v) v.textContent = `v${st.version || "1.2.0"}`;
+    if (v) v.textContent = `v${st.version || "1.2.1"}`;
     const badge = $("#navPendingBadge");
     const pending = (st.counts && st.counts.pending) || 0;
     if (pending > 0) {
