@@ -663,6 +663,11 @@
       btnCancel.disabled = count === 0 || busy;
       btnCancel.textContent = count ? `批量取消（${count}）` : "批量取消";
     }
+    const btnDelete = $("#taskDeleteBtn");
+    if (btnDelete) {
+      btnDelete.disabled = count === 0 || busy;
+      btnDelete.textContent = count ? `批量删除（${count}）` : "批量删除";
+    }
   }
 
   function renderTasksShell(root, keepData) {
@@ -699,6 +704,7 @@
           <button class="btn" id="taskSelectAllBtn" data-action="tasks-select-all" title="全选当前筛选条件下的全部任务（跨页）">全选所有</button>
           <button class="btn btn-ghost" id="taskClearSelBtn" data-action="tasks-clear-selection" title="清空已选任务" disabled>清空选择</button>
           <button class="btn btn-danger" id="taskCancelBtn" data-action="tasks-cancel-selected" title="取消勾选的排队中或搜索中任务" disabled>批量取消</button>
+          <button class="btn btn-danger" id="taskDeleteBtn" data-action="tasks-delete-selected" title="删除勾选的任务记录（媒体与字幕文件保留）；排队中或搜索中的任务会跳过" disabled>批量删除</button>
           <span class="muted small" id="taskSelInfo" hidden></span>
         </div>
         <div id="tasksTable"><div class="loading">正在加载任务…</div></div>
@@ -1054,6 +1060,51 @@
       const skipped = data.skipped ? `，跳过 ${data.skipped} 个非搜索中任务` : "";
       if (data.cancelled) toast(`已取消 ${data.cancelled} 个任务${skipped}`, "ok");
       else toast(`没有可取消的任务${skipped}`, "info");
+      await refreshStats();
+      if (state.view === "tasks") loadTasks(true);
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      state.tasks.cancelling = false;
+      if (state.view === "tasks") syncTaskSelection();
+    }
+  }
+
+  async function deleteSelectedTasks() {
+    if (state.tasks.cancelling) return;
+    const count = selectedTaskCount();
+    if (!count) { toast("请先勾选要删除的任务", "info"); return; }
+    const active = selectedActiveCount();
+    const ok = await confirmDialog(
+      "批量删除任务记录",
+      `删除选中的 <b>${count}</b> 条任务记录？<br>媒体文件和已下载的字幕都会保留；` +
+      (active ? `其中 <b>${active}</b> 个正在排队或搜索，将跳过（需先取消再删除）。` : "记录删除后不可恢复。"),
+      "删除记录", true
+    );
+    if (!ok) return;
+    const mode = state.tasks.selectAll;
+    let payload;
+    if (mode) {
+      payload = {
+        all: true,
+        status: mode.status,
+        kind: mode.kind,
+        query: mode.query,
+        exclude: Array.from(mode.excluded).map(Number).filter((n) => Number.isFinite(n) && n > 0),
+      };
+    } else {
+      payload = {
+        ids: Array.from(state.tasks.selected).map(Number).filter((n) => Number.isFinite(n) && n > 0),
+      };
+    }
+    state.tasks.cancelling = true;
+    syncTaskSelection();
+    try {
+      const data = await api("POST", "/api/tasks/delete", payload);
+      clearTaskSelection();
+      const skipped = data.skipped ? `，跳过 ${data.skipped} 个排队中或搜索中的任务` : "";
+      if (data.deleted) toast(`已删除 ${data.deleted} 条记录${skipped}`, "ok");
+      else toast(`没有可删除的记录${skipped}`, "info");
       await refreshStats();
       if (state.view === "tasks") loadTasks(true);
     } catch (err) {
@@ -2065,6 +2116,7 @@
         case "tasks-select-all": toggleTaskSelectAll(); break;
         case "tasks-clear-selection": clearTaskSelection(); syncTaskSelection(); break;
         case "tasks-cancel-selected": cancelSelectedTasks(); break;
+        case "tasks-delete-selected": deleteSelectedTasks(); break;
         case "task-detail": openTaskDetail(id); break;
         case "task-retry": retryTask(id, false); break;
         case "task-retry-full":

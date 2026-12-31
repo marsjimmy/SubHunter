@@ -1577,6 +1577,56 @@ class Engine:
             self.db.delete_media(int(media_id))
         return {"ok": True}
 
+    def delete_tasks(self, media_ids: list[Any]) -> dict[str, Any]:
+        """批量删除任务记录（不影响媒体与已下载的字幕文件），返回删除数量与跳过数量。"""
+        ids = self._normalize_cancel_ids(media_ids)
+        if not ids:
+            raise ValueError("请选择要删除的任务")
+        if len(ids) > 500:
+            raise ValueError("一次最多删除 500 个任务")
+        return self._delete_task_ids(ids)
+
+    def delete_tasks_by_filter(
+        self, *, status: str = "all", kind: str = "", query: str = "", exclude: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """删除当前筛选条件下的全部任务记录（「全选所有」跨页批量删除）。"""
+        excluded: set[int] = set()
+        for raw in exclude or []:
+            try:
+                mid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0:
+                excluded.add(mid)
+        ids = [
+            mid for mid in self.db.media_ids_by_filter(status=status, query=query, kind=kind)
+            if mid not in excluded
+        ]
+        return self._delete_task_ids(ids)
+
+    def _delete_task_ids(self, ids: list[int]) -> dict[str, Any]:
+        """在 _register_lock 内逐个删除任务记录；排队中/搜索中的任务会跳过，需先取消再删除。"""
+        deleted_ids: list[int] = []
+        skipped = 0
+        names: list[str] = []
+        with self._register_lock:
+            for mid in ids:
+                rec = self.db.get_media(mid)
+                if not rec or rec["status"] in CANCELLABLE_STATUSES:
+                    skipped += 1
+                    continue
+                self.db.delete_media(mid)
+                deleted_ids.append(mid)
+                names.append(rec["filename"])
+        if deleted_ids:
+            self._log(
+                "info", "task",
+                f"批量删除任务记录 {len(deleted_ids)} 个" + (f"，跳过 {skipped} 个" if skipped else ""),
+                "、".join(names[:10]) + ("…" if len(names) > 10 else ""),
+            )
+        return {"ok": True, "deleted": len(deleted_ids), "skipped": skipped,
+                "total": len(ids), "ids": deleted_ids}
+
     def test_provider(self, provider_id: str) -> dict[str, Any]:
         if provider_id not in PROVIDER_SPEC_BY_ID:
             return {"ok": False, "message": "未知字幕库"}

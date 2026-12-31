@@ -295,6 +295,14 @@ class Database:
         )
         return [int(r["id"]) for r in rows]
 
+    def media_ids_by_filter(self, *, status: str = "", query: str = "", kind: str = "") -> list[int]:
+        """当前筛选条件下的全部任务 ID（按更新时间升序），供按条件批量删除使用。"""
+        where_sql, params = self._media_filter_sql(status=status, query=query, kind=kind)
+        rows = self.query(
+            f"SELECT id FROM media{where_sql} ORDER BY updated_at ASC, id ASC", params
+        )
+        return [int(r["id"]) for r in rows]
+
     def status_counts(self) -> dict[str, int]:
         rows = self.query("SELECT status, COUNT(*) AS c FROM media GROUP BY status")
         counts = {r["status"]: int(r["c"]) for r in rows}

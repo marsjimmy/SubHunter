@@ -403,6 +403,59 @@ class CancelAllByFilterTests(CancelTaskMixin, th.EngineTestBase):
         self.assertEqual(res["ids"], [p3])
         self.assertEqual(eng.db.get_media(p3)["status"], "cancelled")
 
+    def test_delete_tasks_by_ids_and_filter(self):
+        """批量删除：按 ID 与按筛选条件删除记录；排队中/搜索中的任务跳过，字幕记录级联删除。"""
+        eng = self.make_engine()
+        c1 = self.add_task(eng, "Dune.2021.1080p.WEB-DL.mkv", "cancelled", title="Dune", seq=1)
+        c2 = self.add_task(eng, "Dune.Part.Two.2024.1080p.mkv", "cancelled", title="Dune Part Two", seq=2)
+        p3 = self.add_task(eng, "Arrival.2016.1080p.WEB-DL.mkv", "pending", title="Arrival", seq=3)
+        s4 = self.add_task(eng, "Zodiac.2007.1080p.mkv", "searching", title="Zodiac", seq=4)
+        done = self.add_task(eng, "Whiplash.2014.1080p.mkv", "downloaded", title="Whiplash", seq=5)
+        eng.db.add_subtitle({
+            "media_id": done, "media_path": eng.db.get_media(done)["path"],
+            "file_path": os.path.join(self.lib, "Whiplash.zh.srt"), "language": "zh-Hans",
+            "provider": "subf2m", "provider_name": "subf2m", "release_name": "Whiplash",
+            "score": 88.0, "format": "srt", "size": 1024, "downloaded_at": 1.0, "manual": 0,
+        })
+
+        # 按筛选条件删除：已取消页签下全选所有，只删除已取消记录
+        res = eng.delete_tasks_by_filter(status="cancelled")
+        self.assertEqual((res["deleted"], res["skipped"], res["total"]), (2, 0, 2))
+        self.assertEqual(set(res["ids"]), {c1, c2})
+        self.assertIsNone(eng.db.get_media(c1))
+        self.assertIsNone(eng.db.get_media(c2))
+        for mid in (p3, s4, done):
+            self.assertIsNotNone(eng.db.get_media(mid))
+
+        # 按 ID 删除：排队中/搜索中、已删除与不存在的任务计入跳过
+        res = eng.delete_tasks([p3, s4, c1, 999999, "bad", 0, -1])
+        self.assertEqual((res["deleted"], res["skipped"], res["total"]), (0, 4, 4))
+        self.assertEqual(res["ids"], [])
+
+        # 空列表与超过上限
+        with self.assertRaises(ValueError):
+            eng.delete_tasks([])
+        with self.assertRaises(ValueError):
+            eng.delete_tasks(list(range(1, 502)))
+
+        # 按筛选条件删除全部（排除已下载）：pending/searching 跳过
+        res = eng.delete_tasks_by_filter(status="all", exclude=[done, "bad", 0, -5])
+        self.assertEqual((res["deleted"], res["skipped"], res["total"]), (0, 2, 2))
+        self.assertIsNotNone(eng.db.get_media(p3))
+        self.assertIsNotNone(eng.db.get_media(s4))
+
+        # 删除已下载记录：字幕记录一并级联删除，状态不限
+        res = eng.delete_tasks([done])
+        self.assertEqual((res["deleted"], res["skipped"], res["total"]), (1, 0, 1))
+        self.assertEqual(res["ids"], [done])
+        self.assertIsNone(eng.db.get_media(done))
+        self.assertEqual(eng.db.query("SELECT * FROM subtitles"), [])
+        self.assertEqual(eng.db.media_filter_counts(), {"total": 2, "active": 2})
+
+        # 按筛选条件删除时没有匹配记录：返回空结果，不报错
+        res = eng.delete_tasks_by_filter(status="cancelled")
+        self.assertEqual((res["deleted"], res["skipped"], res["total"], res["ids"]), (0, 0, 0, []))
+
 
 class CancelTaskApiTests(CancelTaskMixin, th.EngineTestBase):
     def setUp(self):
@@ -615,6 +668,58 @@ class CancelTaskApiTests(CancelTaskMixin, th.EngineTestBase):
         })
         self.assertEqual(code, 200)
         self.assertEqual(data["cancelled"], 0)
+
+    def test_tasks_batch_delete_api(self):
+        """批量删除接口：按 ID 与按筛选条件删除记录，非法参数返回 400。"""
+        self.start_server()
+        eng = self.engines[-1]
+
+        def add(name, status, kind="video", title="", error="", seq=1):
+            path = os.path.join(self.lib, "del", name).replace("\\", "/")
+            return eng.db.insert_media({
+                "path": path, "directory": os.path.dirname(path).replace("\\", "/"),
+                "filename": name, "kind": kind, "title": title or name.split(".")[0],
+                "status": status, "error": error, "discovered_at": float(seq), "updated_at": float(seq),
+            })
+
+        c1 = add("One.2020.1080p.mkv", "cancelled", seq=1)
+        c2 = add("Two.2021.1080p.mkv", "cancelled", seq=2)
+        p3 = add("Three.2022.1080p.mkv", "pending", seq=3)
+        s4 = add("Four.2023.1080p.mkv", "searching", seq=4)
+        done = add("Five.2024.1080p.mkv", "downloaded", seq=5)
+
+        # 按 ID 删除：已取消的删除，排队中/搜索中与不存在的跳过
+        code, data = self.call("POST", "/api/tasks/delete", {"ids": [c1, p3, s4, 999999]})
+        self.assertEqual(code, 200)
+        self.assertEqual((data["deleted"], data["skipped"], data["total"]), (1, 3, 4))
+        self.assertEqual(data["ids"], [c1])
+        self.assertIsNone(eng.db.get_media(c1))
+        self.assertIsNotNone(eng.db.get_media(p3))
+
+        # 按筛选条件删除：已取消页签下删除剩余记录
+        code, data = self.call("POST", "/api/tasks/delete", {"all": True, "status": "cancelled"})
+        self.assertEqual(code, 200)
+        self.assertEqual((data["deleted"], data["skipped"], data["total"]), (1, 0, 1))
+        self.assertEqual(data["ids"], [c2])
+        self.assertIsNone(eng.db.get_media(c2))
+        self.assertIsNotNone(eng.db.get_media(done))
+
+        # 任务列表与统计计数同步更新
+        code, data = self.call("GET", "/api/tasks?status=cancelled")
+        self.assertEqual((code, data["total"]), (200, 0))
+        code, data = self.call("GET", "/api/stats")
+        self.assertEqual(data["stats"]["counts"]["all"], 3)
+        self.assertEqual(data["stats"]["counts"]["cancelled"], 0)
+        code, data = self.call("GET", "/api/logs?limit=30")
+        self.assertTrue(any("删除任务记录" in item["message"] for item in data["items"]))
+
+        # 参数校验
+        code, data = self.call("POST", "/api/tasks/delete", {"ids": []})
+        self.assertEqual(code, 400)
+        code, data = self.call("POST", "/api/tasks/delete", {"ids": "1,2"})
+        self.assertEqual(code, 400)
+        code, data = self.call("POST", "/api/tasks/delete", {"all": True, "exclude": "1,2"})
+        self.assertEqual(code, 400)
 
 
 if __name__ == "__main__":
