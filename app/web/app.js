@@ -53,6 +53,9 @@
     fs: { path: "", data: null, loading: false, target: null, error: "" },
     timers: {},
     subhdWechatTimer: null,
+    updateBusy: false,
+    updateDialog: "",
+    updatePreference: null,
   };
 
   // ------------------------------------------------------------------
@@ -165,8 +168,15 @@
   }
   function closeModal() {
     clearSubhdWechatTimer();
+    if (state.updateDialog) {
+      // 点关闭、按 Esc 或下载后均延后提醒。手动查看已忽略的版本时保留原选择。
+      if (!updatePreference(state.updateDialog).ignored) rememberUpdate(false);
+      state.updateDialog = "";
+      $("#app").inert = false;
+    }
     $("#modalRoot").hidden = true;
     $("#modalBody").innerHTML = "";
+    $("#modalFoot").innerHTML = "";
   }
   function updateModalBody(html) { $("#modalBody").innerHTML = html; }
   function updateModalFoot(html) { $("#modalFoot").innerHTML = html; }
@@ -187,6 +197,103 @@
     state.modalConfirmResolve = null;
     closeModal();
     if (fn) fn(val);
+  }
+
+  // ------------------------------------------------------------------
+  // 版本提醒。检查由 NAS 调度，浏览器仅从本机接口读取结果。
+  // ------------------------------------------------------------------
+  const preferenceKey = "SubHunter.updateReminder";
+  function updatePreference(version) {
+    let p = state.updatePreference;
+    try { p = JSON.parse(localStorage.getItem(preferenceKey)) || p; } catch (_) { /* 禁用存储 */ }
+    return p?.version === version ? p : {};
+  }
+  function rememberUpdate(ignored) {
+    const pref = { version: state.updateDialog, ignored, until: Date.now() + 86400000 };
+    state.updatePreference = pref;
+    try { localStorage.setItem(preferenceKey, JSON.stringify(pref)); } catch (_) { /* 仅本页生效 */ }
+    if (ignored) $("#updateDot").hidden = true;
+  }
+
+  function showRelease(u) {
+    const pkg = u.package;
+    const date = Date.parse(u.published_at);
+    const notes = (u.notes || "").replace(/\*\*|\x60/g, "").replace(/^[-*] /gm, "• ")
+      .replace(/\[([^\]\n]+)\]\(https?:\/\/[^)\n]*\)/g, "$1");
+    const hint = !u.arch ? "未能识别 NAS 架构，请在发布页确认适用的安装包。"
+      : !pkg ? "此版本暂未提供匹配的安装包，请稍后再试。"
+      : "下载后，在飞牛「应用中心 → 手动安装」上传 FPK 即可升级。";
+    state.updateDialog = u.latest_version;
+    openSidebar(false);
+    openModal("发现新版本 v" + u.latest_version, `
+      <div class="release-info">
+        <div class="release-meta">
+          <span>当前 v${esc(u.current_version)}</span>
+          ${Number.isFinite(date) ? `<span>${fmtTime(date / 1000).slice(0, 10)} 发布</span>` : ""}
+          <a href="${esc(u.release_url)}" target="_blank" rel="noopener noreferrer">查看发布页 ↗</a>
+        </div>
+        ${u.error ? `<p class="muted small">本次检查失败，以下为上次成功获取的信息。</p>` : ""}
+        ${notes ? `<div><h4>更新内容</h4><div class="release-notes">${esc(notes)}</div></div>` : ""}
+        <div class="release-package">
+          <strong>${pkg ? esc(pkg.name) : esc(u.arch || "未知架构")}</strong>
+          ${pkg ? `<span class="small muted">${fmtBytes(pkg.size)}</span>` : ""}
+          <p class="small">${hint}</p>
+        </div>
+      </div>`, `
+      <button class="btn btn-ghost" data-action="ignore-update">忽略此版本</button>
+      <button class="btn" data-close="1" title="24 小时后再提醒">稍后提醒</button>
+      ${pkg ? `<a class="btn btn-primary" href="${esc(pkg.url)}" target="_blank" rel="noopener noreferrer" data-action="download-update">立即下载</a>` : ""}
+    `);
+    $("#app").inert = true;
+    $(".modal", $("#modalRoot")).style.width = "min(540px, 100%)";
+    $('#modalFoot [data-close]').focus({ preventScroll: true });
+  }
+
+  function canRemind(u) {
+    if (!u?.enabled || !u.available || u.checking || !state.online || document.hidden ||
+        !$("#modalRoot").hidden || document.activeElement?.matches("input, textarea, select, [contenteditable]")) return false;
+    const pref = updatePreference(u.latest_version);
+    return !pref.ignored && !(pref.until > Date.now());
+  }
+
+  async function remindIfAvailable(u) {
+    if (state.updateBusy || !canRemind(u)) return;
+    state.updateBusy = true;
+    try {
+      const { update } = await api("GET", "/api/updates");
+      if (canRemind(state.stats?.update) && update.available && update.latest_version === u.latest_version) {
+        showRelease(update);
+      }
+    } catch (_) { /* 下次成功刷新状态时再试 */ }
+    finally { state.updateBusy = false; }
+  }
+
+  async function checkUpdates() {
+    if (state.updateBusy) return;
+    state.updateBusy = true;
+    const buttons = $$('[data-action="check-update"]');
+    function markBusy(busy) {
+      buttons.forEach(b => {
+        b.disabled = busy;
+        $(".check-label", b).textContent = busy ? "检查中…" : "检查更新";
+      });
+    }
+    markBusy(true);
+    try {
+      let { update } = await api("POST", "/api/updates/check", {});
+      for (let i = 0; update.checking && i < 20; i++) {
+        await new Promise(resolve => setTimeout(resolve, 600));
+        update = (await api("GET", "/api/updates")).update;
+      }
+      if (update.checking) return toast("仍在后台检查，请稍后查看");
+      if (!update.available) {
+        if (update.error) return toast(update.error, "err");
+        return toast("当前已是最新版本 v" + update.current_version, "ok");
+      }
+      if ($("#modalRoot").hidden) showRelease(update);
+      else toast("发现新版本 v" + update.latest_version + "，请点击版本号查看");
+    } catch (err) { toast(err.message, "err"); }
+    finally { markBusy(false); state.updateBusy = false; }
   }
 
   // ------------------------------------------------------------------
@@ -271,7 +378,10 @@
     const st = state.stats;
     if (!st) return;
     const v = $("#versionText");
-    if (v) v.textContent = `v${st.version || "1.2.1"}`;
+    if (v) v.textContent = `v${st.version || "1.2.2"}`;
+    const u = st.update;
+    $("#updateDot").hidden = !(u?.enabled && u.available && !updatePreference(u.latest_version).ignored);
+    remindIfAvailable(u);
     const badge = $("#navPendingBadge");
     const pending = (st.counts && st.counts.pending) || 0;
     if (pending > 0) {
@@ -1771,6 +1881,12 @@
               ${manualTag}
             </div>
             ${numItem("log_retention", "日志保留条数", "超过约两倍时自动清理较旧日志", 200, 100000)}
+            ${switchItem("auto_check_updates", "自动检查更新", "服务启动时及每 6 小时查询 GitHub 正式版，发现新版本时在应用内提醒。")}
+            <div class="set-item">
+              <div class="si-text"><div class="si-title">字幕猎手 v${esc(state.stats?.version)}</div>
+                <div class="si-desc">NAS 架构 · ${esc(state.stats?.update?.arch || "未知")}</div></div>
+              <button class="btn btn-sm" type="button" data-action="check-update"><span class="check-label">检查更新</span></button>
+            </div>
             <div class="set-item">
               <div class="si-text"><div class="si-title">数据存储位置</div><div class="si-desc mono" style="word-break:break-all">${esc((state.stats && state.stats.data_dir) || "")}</div></div>
             </div>
@@ -2094,6 +2210,9 @@
       switch (action) {
         case "confirm-yes": resolveConfirm(true); break;
         case "confirm-no": resolveConfirm(false); break;
+        case "check-update": checkUpdates(); break;
+        case "ignore-update": rememberUpdate(true); closeModal(); break;
+        case "download-update": setTimeout(() => { if (state.updateDialog) closeModal(); }, 0); break;
         // 任务
         case "tasks-tab":
           if (state.tasks.status !== (el.dataset.status || "all")) clearTaskSelection();

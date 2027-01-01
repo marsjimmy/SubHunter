@@ -16,6 +16,7 @@ VALID_LANGS = ["zh-Hans", "zh-Bi", "zh-Hant", "en", "ja", "ko", "other"]
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "media_dirs": [],
+    "auto_check_updates": True,
     "watch_enabled": True,
     "scan_enabled": True,
     "scan_interval_minutes": 360,
@@ -242,7 +243,7 @@ def sanitize_settings(raw: dict[str, Any], base: dict[str, Any] | None = None) -
                     if p not in dirs and p != "/":
                         dirs.append(p)
         cfg["media_dirs"] = dirs[:50]
-    for key in ("watch_enabled", "scan_enabled", "scan_on_start", "smart_search", "prefer_bilingual", "overwrite_existing", "convert_utf8", "fnos_enabled"):
+    for key in ("auto_check_updates", "watch_enabled", "scan_enabled", "scan_on_start", "smart_search", "prefer_bilingual", "overwrite_existing", "convert_utf8", "fnos_enabled"):
         if key in raw:
             cfg[key] = _as_bool(raw[key], bool(cfg.get(key)))
     for key, lo, hi in (

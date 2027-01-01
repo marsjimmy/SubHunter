@@ -202,7 +202,7 @@ class CancelTaskTests(CancelTaskMixin, th.EngineTestBase):
         self.assertEqual(done["status"], "downloaded")
         subs = self.subtitle_files()
         self.assertEqual(len(subs), 1)
-        self.assertIn(Path(first).stem, subs[0])
+        self.assertIn(Path(searching["filename"]).stem, subs[0])
         self.assertNotIn(Path(cancelled["filename"]).stem, subs[0])
 
     def test_cancel_downloaded_task_is_rejected(self):
@@ -491,7 +491,7 @@ class CancelTaskApiTests(CancelTaskMixin, th.EngineTestBase):
         patcher.start()
         self.addCleanup(patcher.stop)
         db = Database(os.path.join(self.data, "subhunter.db"))
-        save_settings(db, {"watch_enabled": False, "scan_enabled": False, "scan_on_start": False})
+        save_settings(db, {"watch_enabled": False, "scan_enabled": False, "scan_on_start": False, "auto_check_updates": False})
         for pid in ("subf2m", "subtitlecat", "subhd", "opensubtitles", "subdl", "assrt", "zimuku"):
             save_provider_config(db, pid, {"enabled": pid in active})
         httpd, eng = server_mod.create_server("127.0.0.1", 0, self.data)

@@ -567,6 +567,7 @@ class EngineTestBase(unittest.TestCase):
     def make_engine(self, **settings):
         cfg = {
             "media_dirs": [self.lib],
+            "auto_check_updates": False,
             "watch_enabled": False,
             "scan_enabled": False,
             "scan_on_start": False,
@@ -986,7 +987,7 @@ class ServerApiTests(EngineTestBase):
         db_dir = self.data
         from subhunter.db import Database
         db = Database(os.path.join(db_dir, "subhunter.db"))
-        save_settings(db, {"watch_enabled": False, "scan_enabled": False, "scan_on_start": False})
+        save_settings(db, {"watch_enabled": False, "scan_enabled": False, "scan_on_start": False, "auto_check_updates": False})
         for pid in ("subf2m", "subtitlecat", "subhd", "opensubtitles", "subdl", "assrt", "zimuku"):
             save_provider_config(db, pid, {"enabled": pid in active})
         httpd, eng = server_mod.create_server("127.0.0.1", 0, db_dir)
@@ -1014,7 +1015,7 @@ class ServerApiTests(EngineTestBase):
         code, data = self.call("GET", "/api/health")
         self.assertEqual(code, 200)
         self.assertEqual(data["app"], "SubHunter")
-        self.assertEqual(data["version"], "1.2.1")
+        self.assertEqual(data["version"], "1.2.2")
 
         # 静态页面
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=10) as resp:

@@ -219,6 +219,15 @@ class Handler(BaseHTTPRequestHandler):
             self._ok({"stats": eng.get_stats()})
             return
 
+        if path == "/api/updates" and method == "GET":
+            self._ok({"update": eng.updates.status(details=True)})
+            return
+
+        if path == "/api/updates/check" and method == "POST":
+            eng.updates.start_if_due(manual=True)
+            self._ok({"update": eng.updates.status(details=True)})
+            return
+
         # --- 任务 ---
         if path == "/api/tasks" and method == "GET":
             status = self._qs(qs, "status", "all")

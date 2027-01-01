@@ -52,6 +52,7 @@ from .subtitles import (
     extract_subtitle_files,
     validate_and_normalize,
 )
+from .updates import UpdateChecker
 from .util import lang_label, lang_short, normalize_lang
 
 STATUS_LABELS = {
@@ -205,6 +206,7 @@ class Engine:
         os.makedirs(os.path.join(self.data_dir, "cookies"), exist_ok=True)
         self.db = Database(db_path or os.path.join(self.data_dir, "subhunter.db"))
         self.started_at = 0.0
+        self.updates = UpdateChecker()
         self._stop = threading.Event()
         self._queue: "queue.Queue[int]" = queue.Queue()
         self._queued: set[int] = set()
@@ -841,6 +843,9 @@ class Engine:
         while not self._stop.wait(2.0):
             try:
                 cfg = self.settings_snapshot()
+                # 首次调度即检查，之后由检查器限频。与扫描开关及媒体目录无关。
+                if cfg["auto_check_updates"]:
+                    self.updates.start_if_due()
                 if not cfg.get("scan_enabled") or not cfg.get("media_dirs"):
                     continue
                 interval = int(cfg.get("scan_interval_minutes", 360)) * 60
@@ -1718,6 +1723,7 @@ class Engine:
             media_dirs.append({"path": d, "exists": exists, "readable": exists and os.access(d, os.R_OK | os.X_OK)})
         return {
             "version": __version__,
+            "update": {**self.updates.status(), "enabled": cfg["auto_check_updates"]},
             "data_dir": self.data_dir,
             "db_path": self.db.path,
             "started_at": self.started_at,

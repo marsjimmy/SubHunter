@@ -1,8 +1,8 @@
 appname                    = SubHunter
-version                    = 1.2.1
+version                    = 1.2.2
 display_name               = 字幕猎手
 desc                       = 自动为视频和 .strm 文件搜索、匹配和下载字幕。支持 7 个字幕库、实时监控和定时扫描。
-changelog                  = 1.2.1 媒体任务新增批量删除；1.2.0 已取消的任务记录支持在任务列表直接删除；1.1.0 支持取消、全选当页/全选所有、批量取消与页码跳转。
+changelog                  = 1.2.2 新增自动检查更新、应用内弹窗和按 NAS 架构下载 FPK。支持手动检查、稍后提醒和忽略此版本。包含 1.2.1 的媒体任务批量删除功能。
 source                     = thirdparty
 platform                   = x86
 maintainer                 = jimmyliu
