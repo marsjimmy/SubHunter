@@ -378,7 +378,7 @@
     const st = state.stats;
     if (!st) return;
     const v = $("#versionText");
-    if (v) v.textContent = `v${st.version || "1.2.2"}`;
+    if (v) v.textContent = `v${st.version || "1.2.3"}`;
     const u = st.update;
     $("#updateDot").hidden = !(u?.enabled && u.available && !updatePreference(u.latest_version).ignored);
     remindIfAvailable(u);
