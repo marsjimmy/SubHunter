@@ -44,7 +44,8 @@ from .parser import (
     subtitle_format_of,
 )
 from .providers import build_providers
-from .providers.base import DownloadResult, Provider, ProviderContext, ProviderError, language_wanted
+from .providers.base import Provider, ProviderContext, ProviderError, language_wanted
+from .season_cache import SeasonPackCache, SubtitleDownload
 from .subtitles import (
     SubtitleError,
     choose_best_file,
@@ -217,6 +218,7 @@ class Engine:
         self._providers: dict[str, Provider] | None = None
         self._providers_key: Any = None
         self._providers_lock = threading.RLock()
+        self._season_cache = SeasonPackCache()
 
         self._workers: list[threading.Thread] = []
         self._workers_lock = threading.RLock()
@@ -284,6 +286,7 @@ class Engine:
         if self._stop.is_set():
             return
         self._stop.set()
+        self._season_cache.clear()
         if self.watcher is not None:
             try:
                 self.watcher.stop()
@@ -349,6 +352,7 @@ class Engine:
         key = (json.dumps(configs, sort_keys=True, ensure_ascii=False), float(cfg.get("request_timeout", 20)))
         with self._providers_lock:
             if self._providers is None or self._providers_key != key:
+                self._season_cache.clear()
                 self._providers = build_providers(configs, self.data_dir, timeout=float(cfg.get("request_timeout", 20)))
                 self._providers_key = key
             return self._providers
@@ -357,6 +361,7 @@ class Engine:
         with self._providers_lock:
             self._providers = None
             self._providers_key = None
+            self._season_cache.clear()
         with self._manual_lock:
             self._manual_cache.clear()
 
@@ -407,6 +412,8 @@ class Engine:
                 return {"started": True, "summary": dict(self._scan_state)}
             reason = {"manual": "手动", "schedule": "定时", "startup": "启动", "settings": "目录变更"}.get(source, source)
             self._log("info", "scan", f"开始{'全量' if full else '增量'}扫描（{reason}）", "\n".join(dirs))
+            if full:
+                self._season_cache.clear()
             summary = self._scan_dirs(dirs, cfg, full)
             finished = time.time()
             self._scan_state.update(summary)
@@ -842,6 +849,7 @@ class Engine:
     def _scheduler_loop(self) -> None:
         while not self._stop.wait(2.0):
             try:
+                self._season_cache.prune()
                 cfg = self.settings_snapshot()
                 # 首次调度即检查，之后由检查器限频。与扫描开关及媒体目录无关。
                 if cfg["auto_check_updates"]:
@@ -934,20 +942,36 @@ class Engine:
             self._log("warn", "provider", f"{provider.name} 搜索失败：{message}", filename)
         return []
 
-    @staticmethod
-    def _prepare_subtitle(dl: DownloadResult, cand: Candidate, info: MediaInfo, cfg: dict[str, Any]):
+    def _prepare_subtitle(self, provider: Provider, cand: Candidate, info: MediaInfo, cfg: dict[str, Any]):
+        def load() -> SubtitleDownload:
+            dl = provider.download(cand)
+            return SubtitleDownload(extract_subtitle_files(dl.filename, dl.data))
+
         season = info.season if info.season is not None else cand.season
         episode = info.episode if info.episode is not None else cand.episode
-        files = extract_subtitle_files(dl.filename, dl.data)
+        is_pack = bool(cand.score_detail.get("pack"))
+        if is_pack and info.is_tv and episode is not None and cand.uid:
+            download = self._season_cache.get(provider, cand.uid, load)
+        else:
+            download = load()
+        files = download.files
         if info.is_tv and episode is None and len(files) > 1:
             raise SubtitleError("压缩包内有多个字幕，请填写集数后重搜")
         chosen = choose_best_file(
             files, is_tv=info.is_tv, season=season, episode=episode,
-            language=cand.language, fmt_hint=cand.fmt, require_episode=bool(cand.score_detail.get("pack")),
+            language=cand.language, fmt_hint=cand.fmt, require_episode=is_pack,
         )
         fmt = chosen.fmt or subtitle_format_of(chosen.name) or cand.fmt or "srt"
         data = validate_and_normalize(chosen.data, fmt, to_utf8=bool(cfg.get("convert_utf8", True)))
-        return fmt, data, refine_language(cand.language, data)
+        return fmt, data, refine_language(cand.language, data), download
+
+    def _record_download(self, provider_id: str, download: SubtitleDownload) -> bool:
+        """在 _register_lock 内成功写入后调用。同一包只记一次，返回本次是否复用。"""
+        if download.counted:
+            return True
+        self.db.bump_usage(provider_id, "downloaded")
+        download.counted = True
+        return False
 
     def _process_media(self, mid: int) -> None:
         rec = self.db.get_media(mid)
@@ -1106,8 +1130,7 @@ class Engine:
                 continue
             tried.add((cand.provider, cand.uid))
             try:
-                dl = provider.download(cand)
-                fmt, data, language = self._prepare_subtitle(dl, cand, info, cfg)
+                fmt, data, language, download = self._prepare_subtitle(provider, cand, info, cfg)
                 if not language_wanted(language, missing):
                     raise SubtitleError(f"校正后的字幕语言（{lang_label(language)}）不在待补语言中")
                 with self._register_lock:
@@ -1132,10 +1155,10 @@ class Engine:
                         "release_name": cand.release_name or cand.title, "score": cand.score,
                         "format": fmt, "size": len(data), "downloaded_at": time.time(), "manual": 0,
                     })
-                self.db.bump_usage(cand.provider, "downloaded")
+                    reused = self._record_download(cand.provider, download)
                 self._log(
                     "info", "download",
-                    f"已下载字幕：{name} → {os.path.basename(out_path)}（{lang_label(language)} · {provider.name} · 评分 {cand.score}）",
+                    f"{'复用整季包' if reused else '已下载字幕'}：{name} → {os.path.basename(out_path)}（{lang_label(language)} · {provider.name} · 评分 {cand.score}）",
                     f"已查字幕库：{' → '.join(searched)}\n发布名：{cand.release_name or cand.title}\n来源页面：{cand.page_url}\n媒体路径：{path}",
                 )
                 self._notify_fnos(out_path, cfg)
@@ -1359,12 +1382,10 @@ class Engine:
                 raise ValueError("手动下载目录不存在或无权访问")
             target_dir = manual_dir
         try:
-            dl = provider.download(cand)
+            fmt, data, language, download = self._prepare_subtitle(provider, cand, info, cfg)
         except ProviderError as exc:
             self.db.bump_usage(cand.provider, "failed")
             raise ValueError(f"{provider.name} 下载失败：{exc.message}") from exc
-        try:
-            fmt, data, language = self._prepare_subtitle(dl, cand, info, cfg)
         except SubtitleError as exc:
             raise ValueError(str(exc)) from exc
         target = media_path
@@ -1396,10 +1417,10 @@ class Engine:
                     best_candidate_json=json.dumps(self._enrich_candidate(cand), ensure_ascii=False),
                     attempts=0, existing_subs_json=json.dumps(find_existing_subtitles(media_path), ensure_ascii=False),
                 )
-        self.db.bump_usage(cand.provider, "downloaded")
+            reused = self._record_download(cand.provider, download)
         self._log(
             "info", "download",
-            f"手动下载字幕：{info.title} → {os.path.basename(out_path)}（{lang_label(language)} · {provider.name} · 评分 {cand.score}）",
+            f"{'手动复用整季包' if reused else '手动下载字幕'}：{info.title} → {os.path.basename(out_path)}（{lang_label(language)} · {provider.name} · 评分 {cand.score}）",
             f"发布名：{cand.release_name or cand.title}\n来源页面：{cand.page_url}",
         )
         self._notify_fnos(out_path, cfg)
@@ -1419,6 +1440,8 @@ class Engine:
             raise ValueError("媒体目录未授权")
         if not os.path.isfile(rec["path"]):
             raise ValueError("媒体文件不存在或已被移除")
+        if full:
+            self._season_cache.clear()
         with self._register_lock:
             self.db.update_media(int(media_id), status="pending", force=int(full), attempts=0, error="")
         self._enqueue(int(media_id))
