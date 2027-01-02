@@ -7,11 +7,11 @@ import urllib.parse
 from typing import Any
 
 from ..httpclient import NetworkError
-from ..matcher import Candidate, title_similarity
+from ..matcher import Candidate, best_title_similarity
 from ..episodes import ORDINALS, markers
 from ..parser import MediaInfo
 from ..util import clean_text, normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, SearchResults, language_wanted
 
 _SLUG_LANG_MAP = {
     "chinese-bg-code": "zh-Hans",
@@ -80,6 +80,7 @@ class Subf2mProvider(Provider):
         else:
             queries.extend(base_titles)
 
+        results = SearchResults(media, ctx)
         for query in queries:
             try:
                 entries = self._search_entries(query)
@@ -96,9 +97,9 @@ class Subf2mProvider(Provider):
             except NetworkError as exc:
                 raise ProviderError(str(exc), kind="network", retryable=True) from exc
             found = self._parse_items(page.text, target_entry, media, ctx)
-            if found and has_usable_candidate(media, found, ctx.languages):
+            if found and results.has_match(found):
                 return found
-        return []
+        return results.fallback
 
     def _pick_entry(self, entries: list[dict[str, Any]], media: MediaInfo) -> dict[str, Any] | None:
         titles = media.search_titles(prefer="latin") or media.search_titles()
@@ -110,7 +111,7 @@ class Subf2mProvider(Provider):
             if mark and (not media.is_tv or mark.season != season):
                 continue
             core = et[:mark.start].rstrip(" ._–-:") if mark else et
-            sim = max((title_similarity(t, core) for t in titles), default=0.0)
+            sim = best_title_similarity(titles, core, movie=not media.is_tv)
             if sim < 0.62:
                 continue
             score = sim * 100

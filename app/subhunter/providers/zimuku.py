@@ -10,7 +10,7 @@ from ..httpclient import NetworkError
 from ..htmltree import Node, parse_html
 from ..matcher import Candidate, title_similarity
 from ..parser import MediaInfo, has_cjk
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, SearchResults, language_wanted
 
 _BLOCK_HINTS = ("网站访问认证", "访问认证", "yunsuo", "安全验证", "人机验证", "请开启javascript", "cloudflare", "captcha")
 
@@ -137,7 +137,8 @@ class ZimukuProvider(Provider):
         text = resp.text or ""
         self._check_block(text, resp.status)
         if resp.status >= 400:
-            raise ProviderError(f"字幕库返回 HTTP {resp.status}", kind="error")
+            raise ProviderError(f"字幕库返回 HTTP {resp.status}", kind="network" if resp.status >= 500 else "error",
+                                retryable=resp.status >= 500)
         return text, url
 
     def _build_candidates(
@@ -151,6 +152,7 @@ class ZimukuProvider(Provider):
         out: list[Candidate] = []
         base_titles = [t.lower().replace(" ", "") for t in titles]
         checked = 0
+        last_error = None
         for href, label in entries:
             checked += 1
             if checked > 8:
@@ -164,6 +166,8 @@ class ZimukuProvider(Provider):
             except ProviderError as exc:
                 if exc.kind == "blocked" and not out:
                     raise
+                if exc.kind == "network":
+                    last_error = exc
                 continue
             page_title = label or titles[0]
             m_title = re.search(r"<title>(.*?)</title>", detail_text, re.S | re.I)
@@ -187,10 +191,14 @@ class ZimukuProvider(Provider):
                     note=item["note"],
                     ref={"href": item["href"]},
                 ))
+        if not out and last_error:
+            raise last_error
         return out
 
     def search(self, media: MediaInfo, ctx: ProviderContext) -> list[Candidate]:
         titles = media.search_titles(prefer="cjk")[:4]
+        results = SearchResults(media, ctx)
+        last_error = None
         if not titles:
             return []
         for title in titles:
@@ -202,17 +210,21 @@ class ZimukuProvider(Provider):
             for q in queries:
                 try:
                     text, _url = self._get_html("/search?q=" + urllib.parse.quote(q))
+                    found = self._parse_search(text)
+                    if not found:
+                        continue
+                    trial = self._build_candidates(found, titles, media, ctx)
                 except ProviderError as exc:
                     if exc.kind == "blocked":
                         raise
+                    if exc.kind == "network":
+                        last_error = exc
                     continue
-                found = self._parse_search(text)
-                if not found:
-                    continue
-                trial = self._build_candidates(found, titles, media, ctx)
-                if has_usable_candidate(media, trial, ctx.languages):
+                if results.has_match(trial):
                     return trial
-        return []
+        if last_error:
+            raise last_error
+        return results.fallback
 
     @staticmethod
     def _parse_search(text: str) -> list[tuple[str, str]]:

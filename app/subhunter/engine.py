@@ -44,7 +44,7 @@ from .parser import (
     subtitle_format_of,
 )
 from .providers import build_providers
-from .providers.base import DownloadResult, Provider, ProviderContext, ProviderError
+from .providers.base import DownloadResult, Provider, ProviderContext, ProviderError, language_wanted
 from .subtitles import (
     SubtitleError,
     choose_best_file,
@@ -1054,12 +1054,13 @@ class Engine:
             self._log("warn", "provider", f"{msg}：{name}")
             return
 
-        ctx = ProviderContext(languages=missing, timeout=float(cfg.get("request_timeout", 20)), data_dir=self.data_dir)
+        threshold = int(cfg.get("auto_threshold", 50))
+        ctx = ProviderContext(languages=missing, timeout=float(cfg.get("request_timeout", 20)),
+                              data_dir=self.data_dir, min_score=threshold, prefer_bilingual=prefer_bi)
         errors: list[dict[str, str]] = []
         searched: list[str] = []
         accepted: list[Candidate] = []
         rejected: list[Candidate] = []
-        threshold = int(cfg.get("auto_threshold", 50))
         blocked_providers: set[str] = set()
         attempt_errors: list[str] = []
         tried: set[tuple[str, str]] = set()
@@ -1107,6 +1108,8 @@ class Engine:
             try:
                 dl = provider.download(cand)
                 fmt, data, language = self._prepare_subtitle(dl, cand, info, cfg)
+                if not language_wanted(language, missing):
+                    raise SubtitleError(f"校正后的字幕语言（{lang_label(language)}）不在待补语言中")
                 with self._register_lock:
                     current = self.db.get_media(mid)
                     if not current or current["status"] != "searching" or self._stop.is_set():
@@ -1268,7 +1271,8 @@ class Engine:
         order = [pid for pid in (cfg.get("provider_order") or []) if pid in provider_instances]
         if not any(provider_instances[pid].enabled for pid in order):
             raise ValueError("请先启用并配置字幕库")
-        ctx = ProviderContext(languages=languages, timeout=float(cfg.get("request_timeout", 20)), data_dir=self.data_dir)
+        ctx = ProviderContext(languages=languages, timeout=float(cfg.get("request_timeout", 20)),
+                              data_dir=self.data_dir, prefer_bilingual=prefer_bi)
         all_candidates: list[Candidate] = []
         errors: list[dict[str, str]] = []
         for pid in order:
@@ -1329,6 +1333,10 @@ class Engine:
         if provider is None or not provider.enabled:
             raise ValueError("请先启用该字幕库")
         info: MediaInfo = entry["info"]
+        season = info.season if info.season is not None else cand.season
+        episode = info.episode if info.episode is not None else cand.episode
+        if info.is_tv and episode is None and cand.score_detail.get("pack"):
+            raise ValueError("这是剧集合集，请填写集数后重新搜索")
         media_id = entry.get("media_id")
         media_path = entry.get("media_path") or ""
         if media_id:
@@ -1355,8 +1363,6 @@ class Engine:
         except ProviderError as exc:
             self.db.bump_usage(cand.provider, "failed")
             raise ValueError(f"{provider.name} 下载失败：{exc.message}") from exc
-        season = info.season if info.season is not None else cand.season
-        episode = info.episode if info.episode is not None else cand.episode
         try:
             fmt, data, language = self._prepare_subtitle(dl, cand, info, cfg)
         except SubtitleError as exc:

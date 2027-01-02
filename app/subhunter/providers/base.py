@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..httpclient import HttpClient, NetworkError, Response, retry_call
-from ..matcher import Candidate
+from ..matcher import Candidate, score_candidate
 from ..parser import MediaInfo
 from ..util import RateLimiter
 
@@ -35,6 +35,30 @@ class ProviderContext:
     languages: list[str] = field(default_factory=lambda: ["zh-Hans", "zh-Hant", "en"])
     timeout: float = 20.0
     data_dir: str = ""
+    min_score: int = 0  # 手动搜索保留所有通过硬性条件的候选
+    prefer_bilingual: bool = True
+
+
+class SearchResults:
+    """同一字幕库的多次查询。自动搜索未达阈值时继续尝试，保留最高分供任务详情显示。"""
+
+    def __init__(self, media: MediaInfo, ctx: ProviderContext):
+        self.media = media
+        self.ctx = ctx
+        self.fallback: list[Candidate] = []
+
+    def has_match(self, candidates: list[Candidate]) -> bool:
+        for cand in candidates:
+            try:
+                score = score_candidate(self.media, cand, self.ctx.languages,
+                                        prefer_bilingual=self.ctx.prefer_bilingual).score
+            except Exception:
+                continue
+            if score >= self.ctx.min_score:
+                return True
+            if score >= 0 and (not self.fallback or score > self.fallback[0].score):
+                self.fallback = [cand]
+        return False
 
 
 class Provider:
@@ -77,14 +101,13 @@ class Provider:
             cookie_file = os.path.join(self.data_dir, "cookies", f"{self.id}.txt") if self.data_dir else ""
             self._client = HttpClient(
                 base_url=base, proxy=proxy, timeout=self.timeout,
-                default_headers=merged_headers or None, cookie_file=cookie_file,
+                default_headers=merged_headers or None, cookie_file=cookie_file, limiter=self.limiter,
             )
             self._client_key = key
         return self._client
 
     def request(self, method: str, path: str, *, retries: int = 1, **kw: Any) -> Response:
         def call() -> Response:
-            self.limiter.wait()
             return self.client().request(method, path, **kw)
 
         try:
@@ -137,18 +160,4 @@ def language_wanted(language: str, wanted: set[str] | list[str] | tuple[str, ...
         return True
     if language in ("zh-Hans", "zh-Hant") and "zh-Bi" in wanted:
         return True
-    return False
-
-
-def has_usable_candidate(media: MediaInfo, candidates: list[Candidate], languages: list[str]) -> bool:
-    """至少有一个候选能通过引擎匹配规则时才算搜索命中，否则继续尝试别名。"""
-    if not candidates:
-        return False
-    from ..matcher import score_candidate
-    for cand in candidates:
-        try:
-            if score_candidate(media, cand, languages).score >= 0:
-                return True
-        except Exception:
-            continue
     return False

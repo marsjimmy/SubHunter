@@ -4,9 +4,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from test_subhunter import EngineTestBase, SRT_ZH, default_search, touch
+from test_subhunter import EngineTestBase, SRT_ZH, SRT_ZH_HANT, default_search, touch
 from subhunter.config import DEFAULT_SETTINGS, sanitize_settings
-from subhunter.matcher import Candidate, _episode_info, score_candidate, strong_match, title_similarity
+from subhunter.matcher import Candidate, _episode_info, media_from_query, score_candidate, strong_match, title_similarity
 from subhunter.parser import build_media_info, parse_media_name, nfo_index
 from subhunter.providers.base import DownloadResult, ProviderContext, ProviderError, language_wanted
 from subhunter.providers.subtitlecat import SubtitleCatProvider
@@ -16,7 +16,7 @@ from subhunter.providers.opensubtitles import OpenSubtitlesProvider
 from subhunter.providers.assrt import AssrtProvider
 from subhunter.providers.subhd import SubHDProvider
 from subhunter.providers.zimuku import ZimukuProvider
-from subhunter.subtitles import SubtitleError, SubtitleFile, choose_best_file
+from subhunter.subtitles import SubtitleError, SubtitleFile, choose_best_file, extract_subtitle_files, validate_and_normalize
 from subhunter.util import normalize_lang
 
 
@@ -176,6 +176,148 @@ class MediaTests(unittest.TestCase):
 
 
 class SearchLogicRegressionTests(unittest.TestCase):
+    def test_each_http_attempt_obeys_the_provider_rate_limit_once(self):
+        provider = AssrtProvider({"base_url": "https://example.invalid", "token": "token"}, "")
+        client = provider.client()
+        with patch.object(provider.limiter, "wait") as wait, patch.object(client._opener, "open") as request:
+            response = request.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"status":0, "sub":{"subs":[]}}'
+            provider.search(media_from_query("Arrival", alt_title="降临"), ProviderContext())
+            provider.get("/test")
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(wait.call_count, request.call_count)
+
+    def test_assrt_direct_file_respects_language_and_numbered_folders(self):
+        cand = Candidate("assrt", "id", language="zh-Hans", ref={"season": 2, "episode": 3})
+        for prefix in ("Show.S02E03", "Season 2/03", "Season 2/03/Show"):
+            with self.subTest(prefix=prefix):
+                direct = [{"url": lang, "f": f"{prefix}.{lang}.srt"} for lang in ("en", "chs")]
+                self.assertEqual(AssrtProvider._pick_direct_file(direct, cand), direct[1])
+                files = extract_subtitle_files(direct[1]["f"], SRT_ZH)
+                self.assertIs(choose_best_file(files, is_tv=True, season=2, episode=3, require_episode=True),
+                              files[0])
+
+    def test_disabling_conversion_preserves_original_bytes_after_validation(self):
+        for encoding in ("gbk", "utf-16", "utf-8-sig"):
+            with self.subTest(encoding=encoding):
+                raw = SRT_ZH.decode().encode(encoding)
+                self.assertEqual(validate_and_normalize(raw, "srt", to_utf8=False), raw)
+                self.assertEqual(validate_and_normalize(raw, "srt"), SRT_ZH)
+        with self.assertRaises(SubtitleError):
+            validate_and_normalize(b"bad", "srt", to_utf8=False)
+
+    def test_opensubtitles_matches_series_name_not_just_episode_title(self):
+        provider = OpenSubtitlesProvider({"api_key": "key"}, "")
+        media = parse_media_name("Breaking.Bad.S01E01.mkv")
+        item = {"attributes": {
+            "language": "en", "files": [{"file_id": 42, "file_name": "Pilot.srt"}],
+            "feature_details": {"title": "Pilot", "parent_title": "Breaking Bad", "feature_type": "Episode",
+                                "season_number": 1, "episode_number": 1},
+        }}
+        with patch.object(provider, "client") as client:
+            response = client.return_value.request.return_value
+            response.status = 200
+            response.json.return_value = {"data": [item]}
+            out = provider.search(media, ProviderContext(languages=["en"]))
+        self.assertEqual([c.uid for c in out], ["opensubtitles:42"])
+        self.assertTrue(strong_match(media, out[0], 50))
+
+    def test_subdl_queries_all_distinct_requested_languages(self):
+        provider = SubDLProvider({"api_key": "key"}, "")
+        ctx = ProviderContext(languages=["zh-Hans", "zh-Bi", "zh-Hant", "en", "ja", "ko"])
+        with patch.object(provider, "client") as client:
+            request = client.return_value.request
+            request.return_value.status = 200
+            request.return_value.json.return_value = {"status": True, "subtitles": []}
+            provider.search(media_from_query("Arrival"), ctx)
+        self.assertEqual([c.kwargs["params"]["languages"] for c in request.call_args_list],
+                         ["ZH", "ZHT", "EN", "JA", "KO"])
+
+    def test_zimuku_network_failure_does_not_look_like_an_empty_search(self):
+        provider = ZimukuProvider({}, "")
+        with patch.object(provider, "_get_html", side_effect=ProviderError("超时", kind="network")):
+            with self.assertRaises(ProviderError):
+                provider.search(media_from_query("Arrival"), ProviderContext())
+
+    def test_numbered_titles_keep_their_numbers_in_aliases(self):
+        for filename, expected in [
+            ("The.100.S01E01.mkv", ["The 100"]),
+            ("Apollo.13.1995.mkv", ["Apollo 13"]),
+            ("Blade.Runner.2049.2017.mkv", ["Blade Runner 2049"]),
+            ("死侍2.Deadpool.2.2018.mkv", ["死侍2 Deadpool 2", "Deadpool 2", "死侍2"]),
+            ("Deadpool.2.死侍2.2018.mkv", ["Deadpool 2 死侍2", "Deadpool 2", "死侍2"]),
+        ]:
+            with self.subTest(filename=filename):
+                self.assertEqual(parse_media_name(filename).search_titles(), expected)
+
+    def test_mixed_script_titles_still_require_word_boundaries(self):
+        for title, wrong in [("Up", "Superman 超人"), ("Her", "Her Story 她的故事"),
+                             ("Coco", "茧 Cocoon"), ("24", "剧集 x264")]:
+            with self.subTest(title=title):
+                self.assertLess(title_similarity(title, wrong), 0.5)
+        self.assertGreaterEqual(title_similarity("Up", "飞屋环游记 Up (2009)"), 0.8)
+        self.assertGreaterEqual(title_similarity("ER", "ER.S01E02.1080p"), 0.8)
+
+    def test_movie_sequel_does_not_match_original_or_other_sequel(self):
+        for title, wrong in [("Toy Story 2", "Toy Story"), ("Toy Story 2", "Toy Story 3"),
+                             ("流浪地球", "流浪地球2"), ("流浪地球2", "流浪地球"), ("流浪地球2", "流浪地球3"),
+                             ("死侍2 Deadpool 2", "Deadpool"), ("死侍2 Deadpool 2", "死侍")]:
+            with self.subTest(title=title, wrong=wrong):
+                media = parse_media_name(f"{title}.1080p.mkv")
+                def score(label):
+                    cand = Candidate("test", "id", title=label, release_name=label + ".1080p", language="en")
+                    return score_candidate(media, cand, ["en"]).score
+                self.assertLess(score(wrong), 0)
+                self.assertGreaterEqual(score(title), 50)
+
+    def test_sequel_filename_takes_precedence_over_collection_folder(self):
+        media = parse_media_name("Toy.Story.2.1999.mkv", parent_dir="/movies/Toy Story")
+        for title, accepted in [("Toy Story 2", True), ("Toy Story", False)]:
+            cand = Candidate("test", "id", title=title, release_name=title + ".1080p", language="en")
+            self.assertEqual(score_candidate(media, cand, ["en"]).score >= 0, accepted)
+
+    def test_pixel_dimensions_and_episode_numbers_are_not_years(self):
+        for label in ("Arrival.1920x1080", "Arrival.1920×1080"):
+            with self.subTest(label=label):
+                info = parse_media_name(label + ".BluRay.mkv")
+                self.assertEqual((info.title, info.year, info.is_tv), ("Arrival", None, False))
+                cand = Candidate("test", "id", title="Arrival", release_name=label, language="en")
+                self.assertGreater(score_candidate(media_from_query("Arrival", year=2016), cand, ["en"]).score, 0)
+        for label in ("Show.S01E2020", "Show.EP2020", "Show.第2020集"):
+            with self.subTest(label=label):
+                info = parse_media_name(label + ".mkv")
+                self.assertEqual((info.title, info.year, info.episode), ("Show", None, 2020))
+
+    def test_pack_search_with_optional_episode_and_separate_season(self):
+        season_only = media_from_query("Show", is_tv=True, season=2)
+        first = parse_media_name("Show.S01E05.mkv")
+        second = parse_media_name("Show.S02E05.mkv")
+        for label in ("第二季 第1-12集", "Season 2 E01-E12", "S02E01-12"):
+            with self.subTest(label=label):
+                cand = Candidate("test", "pack", title="Show", release_name=label, language="en")
+                self.assertLess(score_candidate(first, cand, ["en"]).score, 0)
+                self.assertGreater(score_candidate(second, cand, ["en"]).score, 0)
+                self.assertGreater(score_candidate(season_only, cand, ["en"]).score, 0)
+                self.assertTrue(cand.score_detail.get("pack"))
+
+    def test_four_digit_episode_range(self):
+        media = parse_media_name("海贼王.S01E1123.mkv")
+        cand = Candidate("test", "pack", title="海贼王", release_name="S01E1101-E1150", language="en")
+        self.assertGreater(score_candidate(media, cand, ["en"]).score, 0)
+        self.assertTrue(cand.score_detail.get("pack"))
+        self.assertFalse(_episode_info("Show.S01E1001-1080p")["ranges"])
+
+    def test_range_folder_is_not_an_episode(self):
+        for folder in ("Show.S02E01-E12", "第二季 第1-12集"):
+            with self.subTest(folder=folder):
+                files = [SubtitleFile(f"{folder}/{n:02d}.srt", SRT_ZH) for n in (2, 5)]
+                self.assertIs(choose_best_file(files, is_tv=True, season=2, episode=5, require_episode=True),
+                              files[1])
+                for season, episode in [(1, 5), (2, 1), (2, 12)]:
+                    with self.assertRaises(SubtitleError):
+                        choose_best_file(files, is_tv=True, season=season, episode=episode, require_episode=True)
+
     def test_short_ascii_title_does_not_match_inside_longer_word(self):
         for short, longer in [("Up", "Superman"), ("Her", "Hercules"), ("It", "The Little Things"), ("Coco", "Cocoon")]:
             with self.subTest(short=short, longer=longer):
@@ -254,6 +396,55 @@ class SearchLogicRegressionTests(unittest.TestCase):
                 patch.object(p, "client"):
             out = p.search(parse_media_name("Show.S01E01.mkv"), ProviderContext(languages=["zh-Bi"]))
         self.assertEqual([c.language for c in out], ["zh-Hans"])
+
+    def test_subtitlecat_original_language_is_scoped_to_search_row(self):
+        p = SubtitleCatProvider({}, "")
+        index = ('<td><a href="subs/1/a.html">Inception</a> (translated from Croatian)</td>'
+                 '<td><a href="subs/2/b.html">Inception</a> (translated from English)</td>'
+                 '<td><a href="subs/3/c.html">Inception</a></td>')
+        pages = [index, "a-orig.srt", "b-orig.srt",
+                 'c-orig.srt <a href="/subs/4/c-zh-TW.srt">Download</a>']
+        with patch.object(p, "get", side_effect=[Mock(status=200, text=s) for s in pages]), \
+                patch("subhunter.providers.subtitlecat.time.sleep"):
+            out = p.search(parse_media_name("Inception.2010.mkv"), ProviderContext())
+        self.assertEqual([(c.language, c.ref["srt_path"]) for c in out],
+                         [("en", "/subs/2/b-orig.srt"), ("zh-Hant", "/subs/4/c-zh-TW.srt")])
+
+    def test_subtitlecat_twi_is_not_traditional_chinese(self):
+        p = SubtitleCatProvider({}, "")
+        index = '<a href="subs/1/f.html">Inception</a>'
+        detail = ('<a id="download_tw" href="/subs/1/f-tw.srt">Download</a>'
+                  '<a id="download_zh-TW" href="/subs/2/f-zh-TW.srt">Download</a>')
+        with patch.object(p, "get", side_effect=[Mock(status=200, text=s) for s in (index, detail)]), \
+                patch("subhunter.providers.subtitlecat.time.sleep"):
+            out = p.search(media_from_query("Inception"), ProviderContext(languages=["zh-Hant"]))
+        self.assertEqual([c.ref["srt_path"] for c in out], ["/subs/2/f-zh-TW.srt"])
+
+    def test_subtitlecat_continues_past_low_scores(self):
+        provider = SubtitleCatProvider({}, "")
+        index = ''.join(f'<a href="subs/{n}/film.html">Arrival (2016)</a>' for n in range(7))
+        pages = [index] + [f'<a href="/subs/{n}/film-en.srt">Download</a>' for n in range(6)]
+        pages.append('<a href="/subs/6/film-zh-CN.srt">Download</a>')
+        with patch.object(provider, "get", side_effect=[Mock(status=200, text=s) for s in pages]), \
+                patch("subhunter.providers.subtitlecat.time.sleep"):
+            out = provider.search(media_from_query("Arrival", year=2016),
+                                  ProviderContext(languages=["zh-Hans", "en"], min_score=60))
+        self.assertIn("zh-Hans", [c.language for c in out])
+
+    def test_subtitlecat_skips_wrong_year_and_continues_after_detail_error(self):
+        p = SubtitleCatProvider({}, "")
+        index = ''.join(f'<a href="subs/{n}/a.html">Dune (1984)</a>' for n in range(6))
+        index += '<a href="subs/7/a.html">Dune (2021)</a><a href="subs/8/b.html">Dune (2021)</a>'
+        def get(path, **kw):
+            if path == "/index.php":
+                return Mock(status=200, text=index)
+            if path == "/subs/7/a.html":
+                raise ProviderError("超时", kind="network", retryable=True)
+            return Mock(status=200, text=f'<a href="{path[:-5]}-zh-CN.srt">Download</a>')
+        with patch.object(p, "get", side_effect=get) as fetch, patch("subhunter.providers.subtitlecat.time.sleep"):
+            out = p.search(parse_media_name("Dune.2021.mkv"), ProviderContext())
+        self.assertEqual([c.ref["srt_path"] for c in out], ["/subs/8/b-zh-CN.srt"])
+        self.assertEqual(fetch.call_count, 3)
 
 
 class ZimukuSubhdParsingTests(unittest.TestCase):
@@ -397,6 +588,54 @@ class AutoSearchTests(EngineTestBase):
     def searched(self):
         return [call["provider"] for call in self.handlers["search_calls"]]
 
+    def test_season_search_lists_pack_without_downloading_an_arbitrary_episode(self):
+        self.handlers["search"] = lambda *_: [
+            Candidate("subf2m", "pack", title="Show", release_name="Show S02E01-E12", language="en"),
+        ]
+        eng = self.make_engine(manual_dir=self.manual_dir)
+        result = eng.manual_search({"title": "Show", "is_tv": True, "season": 2, "languages": ["en"]})
+        self.assertEqual([c["uid"] for c in result["candidates"]], ["pack"])
+        with self.assertRaisesRegex(ValueError, "集数"):
+            eng.manual_download(result["search_id"], "pack")
+        self.assertEqual(self.handlers["download_calls"], [])
+
+    def test_low_score_allows_new_query_but_manual_keeps_low_score(self):
+        provider = OpenSubtitlesProvider({"api_key": "key"}, "")
+        def response(method, path, params, headers):
+            # 首次返回英文，只有去掉年份重搜才有达到自设阈值的中文。
+            first = "year" in params
+            resp = Mock(status=200)
+            resp.json.return_value = {"data": [{"attributes": {
+                "language": "en" if first else "zh-cn", "files": [{"file_id": 1 if first else 2}],
+                "feature_details": {"title": "Arrival", "feature_type": "movie", "year": 2016},
+            }}]}
+            return resp
+        with patch.object(provider, "client") as client:
+            request = client.return_value.request
+            request.side_effect = response
+            eng, row = self.launch({"opensubtitles": provider.search}, auto_threshold=70)
+            self.assertEqual(row["status"], "downloaded", row["error"])
+            self.assertEqual(self.handlers["download_calls"], ["opensubtitles:2"])
+            self.assertEqual(request.call_count, 2)
+            result = eng.manual_search({"media_id": row["id"]})
+            self.assertEqual([c["uid"] for c in result["candidates"]], ["opensubtitles:1"])
+            self.assertEqual(request.call_count, 3)
+
+    def test_best_score_is_available_if_every_alias_misses_threshold(self):
+        provider = OpenSubtitlesProvider({"api_key": "key"}, "")
+        with patch.object(provider, "client") as client:
+            request = client.return_value.request
+            request.return_value.status = 200
+            request.return_value.json.return_value = {"data": [{"attributes": {
+                "language": "en", "files": [{"file_id": 1}],
+                "feature_details": {"title": "Arrival", "year": 2016},
+            }}]}
+            _, row = self.launch({"opensubtitles": provider.search}, auto_threshold=90)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(row["status"], "not_found")
+        self.assertIn("低于自动下载阈值", row["error"])
+        self.assertEqual(self.handlers["download_calls"], [])
+
     def test_smart_auto_stops_but_manual_keeps_all(self):
         providers = {"subf2m": match("subf2m"), "subtitlecat": match("subtitlecat")}
         eng, row = self.launch(providers)
@@ -449,6 +688,16 @@ class AutoSearchTests(EngineTestBase):
         _, row = self.launch(providers)
         self.assertEqual(row["provider"], "subhd")
         self.assertEqual(self.handlers["download_calls"], [k + ":hit" for k in providers])
+
+    def test_corrected_language_must_still_be_missing_before_saving(self):
+        self.handlers["download_by_provider"] = {
+            "subf2m": lambda _: DownloadResult(filename="bad.srt", data=SRT_ZH_HANT, language="zh-Hans"),
+        }
+        providers = {k: match(k) for k in ("subf2m", "subtitlecat")}
+        _, row = self.launch(providers, languages=["zh-Hans"])
+        self.assertEqual(row["provider"], "subtitlecat")
+        self.assertEqual(row["subtitle_lang"], "zh-Hans")
+        self.assertEqual(self.handlers["download_calls"], ["subf2m:hit", "subtitlecat:hit"])
 
     def test_seventh_source_gets_a_chance(self):
         sources = DEFAULT_SETTINGS["provider_order"]

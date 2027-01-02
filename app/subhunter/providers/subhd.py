@@ -12,7 +12,7 @@ from ..htmltree import Node, parse_html
 from ..matcher import Candidate
 from ..parser import MediaInfo
 from ..util import clean_text, normalize_lang, parse_count
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, SearchResults, language_wanted
 
 _SID_RE = re.compile(r"/a/([A-Za-z0-9]+)")
 _CARD_STOP_TAGS = frozenset({"body", "html", "#root", "main", "table", "tbody", "ul", "ol"})
@@ -408,7 +408,7 @@ class SubHDProvider(Provider):
         def lang_ok(language: str) -> bool:
             return language_wanted(language, wanted)
 
-        out: list[Candidate] = []
+        results = SearchResults(media, ctx)
         seen_ids: set[str] = set()
         last_err: ProviderError | None = None
         for title in titles:
@@ -417,7 +417,6 @@ class SubHDProvider(Provider):
                 season = media.season if media.season is not None else 1
                 keywords.append(f"{title} S{season:02d}E{media.episode:02d}")
             keywords.append(title)
-            title_hit = False
             for kw in keywords:
                 try:
                     page = self._search_page(kw)
@@ -433,15 +432,11 @@ class SubHDProvider(Provider):
                 if not got:
                     continue
                 trial = [self._candidate_from_card(c) for c in got]
-                if has_usable_candidate(media, trial, ctx.languages):
-                    out = trial
-                    title_hit = True
-                    break
-            if title_hit:
-                break
-        if not out and last_err is not None:
+                if results.has_match(trial):
+                    return trial
+        if last_err is not None:
             raise last_err
-        return out
+        return results.fallback
 
     def download(self, cand: Candidate) -> DownloadResult:
         self._ensure_login()

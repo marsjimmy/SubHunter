@@ -13,7 +13,7 @@ import tempfile
 import zipfile
 from dataclasses import dataclass
 
-from .episodes import bare_episode, season_episode
+from .episodes import bare_episode, episode_ranges, season_episode
 from .parser import SUBTITLE_EXTS
 
 TEXT_FORMATS = {"srt", "ass", "ssa", "vtt", "smi", "sbv", "lrc"}
@@ -434,8 +434,9 @@ def _extract_recursive(
     if head.startswith(b"<html") or head.startswith(b"<!doctype") or b"<title>" in data[:2000].lower():
         raise SubtitleError("字幕站返回的是网页而不是字幕文件（可能需要登录 Cookie 或触发了人机验证）")
     fmt = _fmt_from_name(filename) or detect_format(data, filename)
-    base = os.path.basename(filename) or f"subtitle.{fmt}"
-    return [SubtitleFile(name=base, data=data, fmt=fmt, rel_path=_join_rel(prefix, base))]
+    # ASSRT 等直链也可能提供包内相对路径，保留目录中的季集信息供二次核对。
+    base = os.path.basename(filename.replace("\\", "/")) or f"subtitle.{fmt}"
+    return [SubtitleFile(name=base, data=data, fmt=fmt, rel_path=_join_rel(prefix, filename or base))]
 
 
 def extract_subtitle_files(filename: str, data: bytes) -> list[SubtitleFile]:
@@ -504,7 +505,7 @@ def validate_and_normalize(data: bytes, fmt: str, to_utf8: bool = True) -> bytes
     head = data[:1024].lstrip().lower()
     if head.startswith(b"<html") or head.startswith(b"<!doctype") or b"<title>just a moment" in head or b"<title>404" in head:
         raise SubtitleError("下载内容不是字幕文件（网页/错误页）")
-    text, encoding = decode_text(data)
+    text, _ = decode_text(data)
     if "\x00" in text[:1000]:
         raise SubtitleError("字幕文件包含异常二进制内容")
     stripped = text.lstrip("\ufeff \t\r\n")
@@ -527,8 +528,8 @@ def validate_and_normalize(data: bytes, fmt: str, to_utf8: bool = True) -> bytes
             raise SubtitleError("LRC 字幕格式校验失败")
     if len(re.sub(r"\s", "", text)) < 10:
         raise SubtitleError("字幕文本内容过短，可能不是有效字幕")
-    if not to_utf8 or fmt in BINARY_FORMATS:
-        return text.encode("utf-8") if encoding != "utf-8" else data
+    if not to_utf8:
+        return data
     # 统一 UTF-8（去掉 BOM，兼容各类播放器与飞牛影视/Emby）
     text = text.lstrip("\ufeff")
     return text.encode("utf-8")
@@ -633,7 +634,8 @@ def _episode_of_path(path: str) -> tuple[int | None, int | None]:
     # 2) 每集一个文件夹：Show.S01E02/简体/字幕.srt
     for d in reversed(dirs):
         ds, de = season_episode(d)
-        if de is not None:
+        # 合集目录中的首尾集号不代表其下每个文件的集号，季号仍可继承。
+        if de is not None and not any(episode_ranges(d)):
             if ds is None:
                 ds = _season_from_dirs(dirs)
             return ds, de

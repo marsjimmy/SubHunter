@@ -15,6 +15,8 @@ import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
+from .util import RateLimiter
+
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -82,6 +84,7 @@ class HttpClient:
         default_headers: dict[str, str] | None = None,
         cookie_file: str = "",
         use_env_proxy: bool = False,
+        limiter: RateLimiter | None = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.proxy = (proxy or "").strip()
@@ -96,6 +99,7 @@ class HttpClient:
             self.default_headers.update(default_headers)
         self.cookie_file = cookie_file
         self.use_env_proxy = use_env_proxy
+        self.limiter = limiter
         self._lock = threading.RLock()
         self._opener = self._build_opener()
 
@@ -226,6 +230,9 @@ class HttpClient:
                 *([] if not self.proxy else [urllib.request.ProxyHandler({"http": self.proxy, "https": self.proxy})]),
             )
 
+        # 同一字幕库的直调、封装请求和重试共用同一个限速器。
+        if self.limiter is not None:
+            self.limiter.wait()
         try:
             with opener.open(req, timeout=timeout or self.timeout) as resp:
                 raw = resp.read()

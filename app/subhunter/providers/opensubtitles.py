@@ -11,7 +11,7 @@ from ..httpclient import NetworkError
 from ..matcher import Candidate, title_similarity
 from ..parser import MediaInfo, has_cjk
 from ..util import normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, SearchResults, language_wanted
 
 _OS_TO_INTERNAL = {
     "zh-cn": "zh-Hans", "zh-tw": "zh-Hant", "zh": "zh-Hans", "zh-hans": "zh-Hans", "zh-hant": "zh-Hant",
@@ -101,6 +101,7 @@ class OpenSubtitlesProvider(Provider):
         titles = media.search_titles(prefer="latin")[:4]
         if not titles:
             return []
+        results = SearchResults(media, ctx)
         for title in titles:
             if len(title.strip()) < 2 and not has_cjk(title):
                 continue
@@ -146,9 +147,9 @@ class OpenSubtitlesProvider(Provider):
                 items = data.get("data") if isinstance(data, dict) else None
                 if isinstance(items, list) and items:
                     found = self._parse_items(items, ctx, media)
-                    if has_usable_candidate(media, found, ctx.languages):
+                    if results.has_match(found):
                         return found
-        return []
+        return results.fallback
 
     def _parse_items(self, items: list[Any], ctx: ProviderContext, media: MediaInfo | None = None) -> list[Candidate]:
         wanted = set(ctx.languages)
@@ -180,7 +181,10 @@ class OpenSubtitlesProvider(Provider):
             language = _OS_TO_INTERNAL.get(os_lang) or normalize_lang(os_lang)
             release = str(attrs.get("release") or "")
             release_full = f"{release} {file_name}"
-            cand_title = str(fd.get("title") or fd.get("movie_name") or attrs.get("movie_name") or "")
+            feature = str(attrs.get("feature_type") or fd.get("feature_type") or "").lower()
+            is_tv = feature in ("episode", "tvseries", "tv") or (not feature and fd.get("episode_number") is not None)
+            series_title = fd.get("parent_title") if is_tv else None
+            cand_title = str(series_title or fd.get("title") or fd.get("movie_name") or attrs.get("movie_name") or "")
             if media_titles:
                 best_sim = max(
                     (title_similarity(t, cand_title) for t in media_titles if t),
@@ -200,8 +204,6 @@ class OpenSubtitlesProvider(Provider):
             fmt = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else "srt"
             if fmt not in ("srt", "ass", "ssa", "vtt", "sub", "sup"):
                 fmt = "srt"
-            feature = str(attrs.get("feature_type") or fd.get("feature_type") or "").lower()
-            is_tv = feature in ("episode", "tvseries", "tv") or (not feature and fd.get("episode_number") is not None)
             subtitles_id = item.get("id")
             count = str(attrs.get("download_count") or "0")
             out.append(Candidate(

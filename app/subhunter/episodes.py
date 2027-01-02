@@ -73,6 +73,38 @@ def markers(text: str) -> Iterator[Marker]:
             yield Marker(m.start(), season, episode)
 
 
+_EPISODE_RANGE_RE = re.compile(
+    # S01E01-E12 / S01E01-12 / E01-E12 / E01-12 / 1x01-1x12 / 第1-12集 等合集跨度写法
+    r"(?:s(?P<s1>\d{1,2})[ ._-]*)?(?:e(?:p|pisode)?[ ._-]*)(?P<a1>\d{1,4})\s*[-~–—]\s*"
+    r"(?:(?:s(?P<s2>\d{1,2})[ ._-]*)?(?:e(?:p|pisode)?[ ._-]*))?(?P<b1>\d{1,4})(?![\dpPiI])"
+    r"|(?<![a-z0-9])(?P<sx1>\d{1,2})x(?P<ax>\d{1,4})\s*[-~–—]\s*(?:(?P<sx2>\d{1,2})x)?(?P<bx>\d{1,4})(?![\dpPiI])"
+    r"|第\s*(?P<cn1>\d{1,4})\s*[-~–—至到]\s*(?P<cn2>\d{1,4})\s*[集话話]",
+    re.I,
+)
+
+
+def episode_ranges(text: str) -> Iterator[tuple[int | None, int, int]]:
+    """返回同一季内明确标注的连续集数范围。"""
+    for m in _EPISODE_RANGE_RE.finditer(text):
+        if m.group("a1") is not None:
+            s1 = int(m.group("s1")) if m.group("s1") else None
+            s2 = int(m.group("s2")) if m.group("s2") else s1
+            start, end = int(m.group("a1")), int(m.group("b1"))
+        elif m.group("ax") is not None:
+            s1 = s2 = int(m.group("sx1"))
+            if m.group("sx2") and int(m.group("sx2")) != s1:
+                continue
+            start, end = int(m.group("ax")), int(m.group("bx"))
+        else:
+            s1 = s2 = None
+            start, end = int(m.group("cn1")), int(m.group("cn2"))
+        if (s1 is not None and s1 > 99) or (s2 is not None and s2 > 99) or s2 != s1:
+            continue
+        if start < 1 or end > 9999 or end <= start or end - start > 200:
+            continue
+        yield s1, start, end
+
+
 def season_episode(text: str) -> tuple[int | None, int | None]:
     season = episode = None
     for mark in markers(text):

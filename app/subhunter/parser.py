@@ -8,7 +8,7 @@ import re
 import time
 import urllib.parse
 from dataclasses import dataclass, field, asdict
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import gateway
 from .episodes import bare_episode, markers, number, season_episode
@@ -37,7 +37,7 @@ JUNK_DIRS = {
 # 文件名中表示“正片结束 / 压制信息开始”的标记（按优先级找到最早出现的位置截断标题）
 _TAG_PATTERN = re.compile(
     r"(?i)(?:^|(?<=[\s._\-\[\(【]))"
-    r"(?:2160p|1080p|1080i|720p|576p|480p|4k|uhd|hd|sd|"
+    r"(?:\d{3,4}[x×]\d{3,4}|2160p|1080p|1080i|720p|576p|480p|4k|uhd|hd|sd|"
     r"bluray|blu-ray|bdrip|brrip|bdremux|bdmv|remux|"
     r"web-dl|webdl|webrip|web|hdtv|hdrip|dvdrip|dvdscr|dvd|hdcam|camrip|hdtc|tc|"
     r"x264|x265|h\.?264|h\.?265|hevc|avc|xvid|divx|av1|vp9|"
@@ -51,7 +51,8 @@ _TAG_PATTERN = re.compile(
 )
 
 _ID_TAG = re.compile(r"[\[({【]\s*(tmdb|imdb|tvdb)(?:id)?[ =:_-]+((?:tt)?\d+)\s*[\])}】]", re.I)
-_YEAR_RE = re.compile(r"(?<![0-9])((?:19|20)\d{2})(?![0-9pPiIkK])")
+_YEAR_RE = re.compile(r"(?<![0-9])((?:19|20)\d{2})(?![0-9pik]|[x×]\d{3,4}|\s*[集话話期回])", re.I)
+_EPISODE_PREFIX_RE = re.compile(r"(?:s\d{1,2}[ ._-]*e|(?<![a-z0-9])ep(?:isode)?)[ ._-]*$", re.I)
 _ANIME_EP_RE = re.compile(r"(?:^|[\s._])[-–]\s*(\d{1,4})(?:v\d)?(?:\s*[\[\(（【]|\s*$)")
 _ANIME_COMPACT_EP_RE = re.compile(r"(?<=[A-Za-z\u3400-\u9fff])[-_]\s*(\d{1,4})(?:v\d)?(?:\s*[\[\(（【]|\s*$)")
 _BRACKET_EP_RE = re.compile(r"[\[【]\s*(\d{1,4})(?:v\d)?\s*[\]】]")
@@ -120,21 +121,23 @@ def _norm_spaces(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip(" ._-\t")
 
 
+def _bilingual_parts(text: str) -> tuple[str, str]:
+    """只拆分中英混排片名，保留各自的数字，如「死侍2 Deadpool 2」。"""
+    if not has_cjk(text) or not re.search(r"[A-Za-z]", text):
+        return "", ""
+    han = r"[\u3400-\u9fff][\u3400-\u9fff0-9]*"
+    cjk = " ".join(re.findall(han, text))
+    latin = " ".join(re.findall(r"[A-Za-z0-9][A-Za-z0-9'&:,.!?]*", re.sub(han, " ", text))).strip(" ,.-")
+    return cjk, latin
+
+
 def _derive_alt_title(title: str) -> str:
     """当中英文片名混在同一个标题里时，拆出另一语言部分作为备选标题。"""
-    if not title:
-        return ""
-    text = _norm_spaces(title)
-    if not has_cjk(text):
-        return ""
-    cjk_parts = re.findall(r"[\u3400-\u9fff0-9]+", text)
-    latin_parts = re.findall(r"[A-Za-z][A-Za-z0-9'&:,.!?]*", text)
-    cjk = " ".join(p for p in cjk_parts if p)
-    latin = " ".join(latin_parts).strip(" ,.-")
+    cjk, latin = _bilingual_parts(title)
     if cjk and latin and len(latin) >= 3:
         # 标题里中文在前、英文在后时，英文部分就是备选标题
         return latin
-    if cjk and cjk != text:
+    if cjk and cjk != title:
         return cjk
     return ""
 
@@ -180,6 +183,13 @@ def _extract_quality(stem: str) -> tuple[str, str, str]:
     return resolution, source, group
 
 
+def year_tokens(text: str) -> Iterator[tuple[int, int]]:
+    """媒体和候选共用年份识别，排除像素尺寸与明确的四位集号。"""
+    for m in _YEAR_RE.finditer(text or ""):
+        if not _EPISODE_PREFIX_RE.search(text, 0, m.start()):
+            yield m.start(), int(m[1])
+
+
 def _year_positions(stem: str) -> list[tuple[int, int]]:
     """返回可当作年份的 (位置, 年份) 列表。
 
@@ -187,13 +197,12 @@ def _year_positions(stem: str) -> list[tuple[int, int]]:
     但《1917.2019》里第二个 2019 前面已有数字 1917，仍应识别为年份。
     """
     out: list[tuple[int, int]] = []
-    for m in _YEAR_RE.finditer(stem or ""):
-        before = stem[: m.start()]
+    for pos, year in year_tokens(stem):
+        before = stem[:pos]
         if not re.search(r"[\u3400-\u9fffA-Za-z0-9]", before):
             continue
-        year = int(m.group(1))
         if 1900 <= year <= time.localtime().tm_year + 2:
-            out.append((m.start(), year))
+            out.append((pos, year))
     return out
 
 
@@ -546,12 +555,9 @@ def _clean_folder_title(folder_name: str) -> str:
     m_tag = _TAG_PATTERN.search(name)
     if m_tag and m_tag.start() >= 2 and re.search(r"[\u3400-\u9fffA-Za-z]", name[: m_tag.start()]):
         cut = m_tag.start()
-    for m in _YEAR_RE.finditer(name):
-        if re.search(r"[\u3400-\u9fffA-Za-z]", name[: m.start()]):
-            pos = m.start()
-            if cut is None or pos < cut:
-                cut = pos
-            break
+    years = _year_positions(name)
+    if years and (cut is None or years[0][0] < cut):
+        cut = years[0][0]
     if cut is not None:
         candidate = name[:cut].rstrip(" ._-")
         if candidate:
@@ -593,10 +599,7 @@ def _title_variants(text: str) -> list[str]:
         re.sub(r"(?<=[A-Za-z0-9])\.(?=[A-Za-z0-9])", " ", base),
         re.sub(r"\.+", " ", base),
     ]
-    cjk_parts = re.findall(r"[\u3400-\u9fff0-9]+", base)
-    latin_parts = re.findall(r"[A-Za-z][A-Za-z0-9'&:,.!?]*", base)
-    cjk = " ".join(p for p in cjk_parts if p).strip(" ,.-")
-    latin = " ".join(latin_parts).strip(" ,.-")
+    cjk, latin = _bilingual_parts(base)
     if cjk and latin:
         raw_variants.extend([cjk, latin])
     out: list[str] = []

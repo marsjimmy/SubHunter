@@ -9,7 +9,7 @@ from typing import Any
 from ..httpclient import NetworkError
 from ..matcher import Candidate
 from ..parser import MediaInfo, has_cjk
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, SearchResults
 
 _LANG_CODES = {
     "zh-Hans": "ZH",
@@ -112,7 +112,8 @@ class SubDLProvider(Provider):
         errors: list[str] = []
         total_requests = 0
         failed_requests = 0
-        for lang, code in lang_codes[:3]:
+        for lang, code in lang_codes:
+            results = SearchResults(media, ctx)
             lang_out: list[Candidate] = []
             for title in titles:
                 if len(title.strip()) < 2 and not has_cjk(title):
@@ -169,12 +170,12 @@ class SubDLProvider(Provider):
                         continue
                     if data.get("subtitles"):
                         trial = self._build_candidates(data, lang, code, media)
-                        if has_usable_candidate(media, trial, ctx.languages):
+                        if results.has_match(trial):
                             lang_out = trial
                             break
                 if lang_out:
                     break
-            out.extend(lang_out)
+            out.extend(lang_out or results.fallback)
         if not out and errors and failed_requests == total_requests and total_requests > 0:
             raise ProviderError("SubDL 请求失败：" + errors[0], kind="network", retryable=True)
         return out

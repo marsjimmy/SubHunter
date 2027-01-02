@@ -4,12 +4,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ..episodes import season_episode
 from ..httpclient import NetworkError
 from ..matcher import Candidate
 from ..parser import MediaInfo, has_cjk
+from ..subtitles import SubtitleError, SubtitleFile, choose_best_file
 from ..util import normalize_lang
-from .base import DownloadResult, Provider, ProviderContext, ProviderError, has_usable_candidate, language_wanted
+from .base import DownloadResult, Provider, ProviderContext, ProviderError, SearchResults, language_wanted
 
 
 class AssrtProvider(Provider):
@@ -96,6 +96,7 @@ class AssrtProvider(Provider):
 
         wanted = set(ctx.languages)
         last_err: ProviderError | None = None
+        results = SearchResults(media, ctx)
         for q, is_episode_query in queries:
             if len(q.strip()) < 2 and not has_cjk(q):
                 continue
@@ -124,32 +125,26 @@ class AssrtProvider(Provider):
                 hint = {"season": media.season if media.season is not None else 1, "episode": media.episode}
                 for cand in trial:
                     cand.ref.update(hint)
-            if has_usable_candidate(media, trial, ctx.languages):
+            if results.has_match(trial):
                 return trial
         if last_err is not None:
             raise last_err
-        return []
+        return results.fallback
 
     @staticmethod
     def _pick_direct_file(direct: list[dict[str, Any]], cand: Candidate) -> dict[str, Any] | None:
-        """从字幕包的文件直链中挑出目标集数（若无集数要求则优先匹配格式）。"""
+        """直链与下载整个压缩包使用相同的选集、语言和格式规则。"""
         ref = cand.ref or {}
-        hint_s, hint_e = ref.get("season"), ref.get("episode")
-        pool = direct
-        if hint_e is not None:
-            exact: list[dict[str, Any]] = []
-            for item in direct:
-                fs, fe = season_episode(str(item.get("f") or ""))
-                if fe == hint_e and (fs is None or hint_s is None or fs == hint_s):
-                    exact.append(item)
-            if not exact:
-                return None
-            pool = exact
-        if cand.fmt:
-            for item in pool:
-                if str(item["f"]).lower().endswith("." + cand.fmt):
-                    return item
-        return pool[0]
+        episode = ref.get("episode")
+        files = [SubtitleFile(name=item["f"], data=b"") for item in direct]
+        try:
+            chosen = choose_best_file(
+                files, is_tv=episode is not None, season=ref.get("season"), episode=episode,
+                language=cand.language, fmt_hint=cand.fmt, require_episode=True,
+            )
+        except SubtitleError:
+            return None
+        return direct[files.index(chosen)]
 
     @staticmethod
     def _lang_of(desc: str, langlist: dict[str, Any]) -> str:
