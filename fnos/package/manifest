@@ -1,8 +1,8 @@
 appname                    = SubHunter
-version                    = 1.2.3
+version                    = 1.2.4
 display_name               = 字幕猎手
 desc                       = 自动为视频和 .strm 文件搜索、匹配和下载字幕。支持 7 个字幕库、实时监控和定时扫描。
-changelog                  = 1.2.3 修复低分候选导致的漏搜、电影续集和跨季合集误配。改进四位集号识别、压缩包选集和字幕语言判断，修复部分字幕库请求限速及关闭 UTF-8 转换后仍改写编码的问题。
+changelog                  = 1.2.4 多集命中同一整季包时共享下载和解压结果，每集独立选择字幕。新增限时内存缓存和复用日志，同一个包首次保存成功后只计一次下载。
 source                     = thirdparty
 platform                   = x86
 maintainer                 = jimmyliu

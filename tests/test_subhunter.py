@@ -1015,7 +1015,7 @@ class ServerApiTests(EngineTestBase):
         code, data = self.call("GET", "/api/health")
         self.assertEqual(code, 200)
         self.assertEqual(data["app"], "SubHunter")
-        self.assertEqual(data["version"], "1.2.3")
+        self.assertEqual(data["version"], "1.2.4")
 
         # 静态页面
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=10) as resp:
